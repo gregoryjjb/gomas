@@ -447,7 +447,7 @@ func (pi *playerInternals) playShow(id string, startedAt time.Time) error {
 func (pi *playerInternals) playNextShow() error {
 	pi.clearCurrentShow()
 
-	if pi.queue.Length() > 1 {
+	if pi.queue.Length() > 0 {
 		pi.queue.Advance()
 		if err := pi.playShow(pi.queue.Current(), time.Time{}); err != nil {
 			return err
@@ -478,7 +478,7 @@ func (pi *playerInternals) playAllShows() error {
 func (pi *playerInternals) handleShowEnd() {
 	pi.clearCurrentShow()
 
-	if pi.queue.Length() > 1 {
+	if pi.queue.Length() > 0 {
 		log.Info().
 			Str("period", pi.config.RestPeriod().String()).
 			Str("next_up", pi.queue.PeekNext()).

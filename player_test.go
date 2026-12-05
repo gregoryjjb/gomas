@@ -8,6 +8,7 @@ import (
 	"errors"
 	gomas "gregoryjjb/gomas"
 	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -92,6 +93,55 @@ tracks = ["Roof 1", "Roof 2"]`,
 
 type fakeStorage map[string]gomas.ShowData
 
+func TestPlayAllRepeatsSingleShow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := newTestConfig(t, gomas.Flags{}, nil, `data_dir = "/data"
+pinout = [17, 27]
+tracks = ["Roof 1", "Roof 2"]
+bias = "0s"
+rest_period = "1s"`)
+		gpio := &collectGPIO{}
+		player := gomas.NewPlayer(t.Context(), config, fakeStorage{"show": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
+		player.PlayAll()
+		synctest.Wait()
+		require.Equal(t, "playing", player.State())
+		for cycle := 0; cycle < 3; cycle++ {
+			time.Sleep(3100 * time.Millisecond)
+			synctest.Wait()
+			require.Equal(t, "resting", player.State())
+			frames, _ := gpio.takeUpdates()
+			require.Equal(t, []map[string]bool{
+				{"Roof 1": true},
+				{"Roof 1": false, "Roof 2": true},
+				{"Roof 2": false},
+			}, frames)
+			time.Sleep(time.Second)
+			synctest.Wait()
+			require.Equal(t, "playing", player.State())
+		}
+		player.Static(false)
+		synctest.Wait()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		require.Equal(t, "idle", player.State())
+	})
+}
+
+func TestPlayAllNextWithSingleShow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := newTestConfig(t, gomas.Flags{}, nil, `data_dir = "/data"`)
+		gpio := &collectGPIO{}
+		player := gomas.NewPlayer(t.Context(), config, fakeStorage{"show": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
+		player.PlayAll()
+		synctest.Wait()
+		player.Next()
+		synctest.Wait()
+		require.Equal(t, "playing", player.State())
+		_, states := gpio.takeUpdates()
+		require.Equal(t, []bool{false, false}, states)
+	})
+}
+
 func (f fakeStorage) ReadShowData(name string) (gomas.ShowData, error) {
 	p, ok := f[name]
 	if !ok {
@@ -119,7 +169,7 @@ func (f fakeStorage) ReadAudio(name string) (afero.File, error) {
 }
 
 func (f fakeStorage) ListShows() ([]string, error) {
-	return nil, nil
+	return slices.Sorted(maps.Keys(f)), nil
 }
 
 type collectGPIO struct {
