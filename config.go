@@ -266,6 +266,10 @@ func (c *Config) Port() string {
 	return cmp.Or(c.getEnv("PORT"), "1225")
 }
 
+func (c *Config) EditorURL() string {
+	return cmp.Or(c.getEnv("GOMAS_EDITOR_URL"), "https://shimmer.brisebois.dev")
+}
+
 func (c *Config) DataDir() string {
 	return c.toml.Load().DataDir
 }

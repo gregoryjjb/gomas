@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -138,6 +139,10 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 	if err != nil {
 		return nil, fmt.Errorf("get hostname: %w", err)
 	}
+	editorURL, err := url.Parse(config.EditorURL())
+	if err != nil || (editorURL.Scheme != "http" && editorURL.Scheme != "https") || editorURL.Host == "" {
+		return nil, fmt.Errorf("GOMAS_EDITOR_URL must be an absolute HTTP or HTTPS URL")
+	}
 
 	r := chi.NewRouter()
 	get := func(pattern string, handler HandlerWithError) {
@@ -155,7 +160,7 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 	r.Use(middleware.Compress(5))
 	r.Use(LoggerMiddleware(&log.Logger))
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins: []string{"http://localhost:5173"},
+		AllowedOrigins: []string{editorURL.Scheme + "://" + editorURL.Host},
 		AllowedMethods: []string{"GET", "POST", "PUT"},
 	}))
 
@@ -172,12 +177,13 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 
 		pagedata := struct {
 			Hostname  string
+			EditorURL string
 			Role      Role
 			Slaves    map[string]Slave
 			Shows     []string
 			Playlists []Playlist
 			Exist     map[string]bool
-		}{Hostname: hostname, Role: config.Role(), Shows: shows, Playlists: playlists, Exist: make(map[string]bool)}
+		}{Hostname: hostname, EditorURL: editorURL.String(), Role: config.Role(), Shows: shows, Playlists: playlists, Exist: make(map[string]bool)}
 		if pagedata.Role == RoleMaster {
 			pagedata.Slaves = registry.Snapshot()
 		}
@@ -400,6 +406,10 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 		return nil
 	})
 
+	// Shared by play and static commands. Check again after downloading so a
+	// slow older play cannot overwrite a newer command or its show data.
+	var slaveCommandMu sync.Mutex
+	var lastSlaveCommand time.Time
 	get("/api/playSlave", func(w http.ResponseWriter, r *http.Request) error {
 		if config.Role() != RoleSlave {
 			return fmt.Errorf("%w: slave role required, found: %q", ErrValidation, config.Role())
@@ -439,6 +449,15 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 			Host:   netip.AddrPortFrom(remote.Addr(), uint16(masterPort)).String(),
 		}
 
+		slaveCommandMu.Lock()
+		stale := !startTime.After(lastSlaveCommand)
+		slaveCommandMu.Unlock()
+		if stale {
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
+
+		var downloaded []byte
 		localHash, err := storage.ShowHash(name)
 		if err != nil {
 			return err
@@ -470,12 +489,25 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 			if _, err := DecodeShow(bytes.NewReader(raw)); err != nil {
 				return fmt.Errorf("invalid downloaded show data: %w", err)
 			}
-			if err := storage.WriteRawShowData(name, bytes.NewReader(raw)); err != nil {
+			downloaded = raw
+		}
+
+		slaveCommandMu.Lock()
+		defer slaveCommandMu.Unlock()
+		if !startTime.After(lastSlaveCommand) {
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		if downloaded != nil {
+			if err := storage.WriteRawShowData(name, bytes.NewReader(downloaded)); err != nil {
 				return fmt.Errorf("save downloaded show data: %w", err)
 			}
 		}
-
 		player.PlaySlave(name, startTime)
+		lastSlaveCommand = startTime
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
@@ -490,6 +522,28 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 	// Set static state
 	get("/api/static", func(w http.ResponseWriter, r *http.Request) error {
 		state := r.URL.Query().Get("value") == "1"
+		if timestamp, ok := r.URL.Query()["commandTimeMicro"]; ok {
+			if config.Role() != RoleSlave {
+				return fmt.Errorf("%w: slave role required", ErrValidation)
+			}
+			commandTime, err := UnmarshalStartTime(timestamp[0])
+			if err != nil || commandTime.IsZero() {
+				return fmt.Errorf("%w: commandTimeMicro must be a valid Unix microsecond timestamp", ErrValidation)
+			}
+			slaveCommandMu.Lock()
+			defer slaveCommandMu.Unlock()
+			if !commandTime.After(lastSlaveCommand) {
+				w.WriteHeader(http.StatusNoContent)
+				return nil
+			}
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
+			player.Static(state)
+			lastSlaveCommand = commandTime
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
 
 		player.Static(state)
 

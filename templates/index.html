@@ -272,13 +272,15 @@
         });
       }
 
-      const shimmerURL = "http://localhost:5173";
+      const shimmerURL = {{.EditorURL}};
 
       document.querySelectorAll("a[data-edit-show]").forEach((el) => {
-        el.href = `${shimmerURL}/#${new URLSearchParams({
+        const editURL = new URL(shimmerURL);
+        editURL.hash = new URLSearchParams({
           host: location.origin,
           name: el.dataset.editShow,
-        }).toString()}`;
+        }).toString();
+        el.href = editURL.toString();
       });
 
       // // Disabling because it's messy and untested

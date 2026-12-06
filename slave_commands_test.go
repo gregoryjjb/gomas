@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -56,7 +58,14 @@ func TestSlaveRegistryCommands(t *testing.T) {
 				select {
 				case request := <-requests:
 					require.Equal(t, tc.path, request.Path)
-					require.Equal(t, tc.query, request.Query())
+					query := request.Query()
+					if tc.path == "/api/static" {
+						stamp, err := UnmarshalStartTime(query.Get("commandTimeMicro"))
+						require.NoError(t, err)
+						require.WithinDuration(t, time.Now(), stamp, 3*time.Second)
+						query.Del("commandTimeMicro")
+					}
+					require.Equal(t, tc.query, query)
 				case <-time.After(3 * time.Second):
 					t.Fatal("missing slave command")
 				}
@@ -79,8 +88,8 @@ func TestSlaveCommandAddressFallback(t *testing.T) {
 	require.EqualValues(t, 1, calls.Load())
 }
 
-func TestSlaveCommandSendsOnceAfterConnecting(t *testing.T) {
-	for _, status := range []int{http.StatusNoContent, http.StatusInternalServerError, http.StatusTemporaryRedirect} {
+func TestSlaveCommandDoesNotRetrySuccessOrPermanentErrors(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusBadRequest, http.StatusTemporaryRedirect} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -97,7 +106,7 @@ func TestSlaveCommandSendsOnceAfterConnecting(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, http.StatusText(status))
 			}
-			require.EqualValues(t, 1, calls.Load(), "HTTP errors and redirects must not resend the command")
+			require.EqualValues(t, 1, calls.Load(), "success, permanent errors and redirects must not resend the command")
 		})
 	}
 }
@@ -153,5 +162,162 @@ func TestSlaveCommandCancellation(t *testing.T) {
 		require.True(t, errors.Is(err, context.Canceled), "%v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("request did not cancel")
+	}
+}
+
+func TestSlaveConnectionFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slave := Slave{Addrs: []netip.Addr{
+			netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"),
+		}, Port: 1225}
+		ctx, cancel := context.WithTimeout(t.Context(), slaveCommandTimeout)
+		defer cancel()
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		started := time.Now()
+		var endpoints []string
+		conn, err := dialSlave(ctx, slave, "tcp", func(ctx context.Context, network, endpoint string) (net.Conn, error) {
+			require.Equal(t, "tcp", network)
+			endpoints = append(endpoints, endpoint)
+			if len(endpoints) < 2 {
+				return nil, errors.New("connection refused")
+			}
+			// A slow successful connection must survive the old one-second limit.
+			time.Sleep(2 * time.Second)
+			require.NoError(t, ctx.Err())
+			return client, nil
+		})
+		require.NoError(t, err)
+		require.Same(t, client, conn)
+		require.Equal(t, []string{"192.0.2.1:1225", "192.0.2.2:1225"}, endpoints)
+		require.Equal(t, 2*time.Second, time.Since(started))
+	})
+}
+
+func TestSlaveConnectionTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), slaveCommandTimeout)
+		defer cancel()
+		slave := Slave{Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}, Port: 1225}
+		started := time.Now()
+		var attempts []time.Duration
+		conn, err := dialSlave(ctx, slave, "tcp", func(ctx context.Context, _, _ string) (net.Conn, error) {
+			attemptStarted := time.Now()
+			<-ctx.Done()
+			attempts = append(attempts, time.Since(attemptStarted))
+			return nil, ctx.Err()
+		})
+		require.Nil(t, conn)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 6*time.Second, time.Since(started))
+		require.Equal(t, []time.Duration{3 * time.Second, 3 * time.Second}, attempts, "each address must be tried only once")
+	})
+}
+
+func TestSlaveConnectionCancellation(t *testing.T) {
+	for _, duringDial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("duringDial=%t", duringDial), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				slave := Slave{Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}, Port: 1225}
+				if !duringDial {
+					cancel()
+				}
+				calls := 0
+				var err error
+				go func() {
+					_, err = dialSlave(ctx, slave, "tcp", func(ctx context.Context, _, _ string) (net.Conn, error) {
+						calls++
+						<-ctx.Done()
+						return nil, ctx.Err()
+					})
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				require.ErrorIs(t, err, context.Canceled)
+				if duringDial {
+					require.Equal(t, 1, calls, "cancellation must prevent trying the next address")
+				} else {
+					require.Zero(t, calls, "canceled requests must not connect")
+				}
+			})
+		})
+	}
+}
+
+func TestSlaveRegistryNewCommandCancelsPrevious(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	received := make(chan *url.URL, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/playSlave" {
+			close(started)
+			<-r.Context().Done()
+			close(canceled)
+			return
+		}
+		received <- r.URL
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	registry := &SlaveRegistry{masterPort: 1225, slaves: map[string]Slave{"roof": commandTestSlave(server)}}
+	registry.Play(ctx, "show", "hash", time.Now())
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("play command did not arrive")
+	}
+	registry.Static(ctx, false)
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("previous command was not canceled")
+	}
+	select {
+	case request := <-received:
+		require.Equal(t, "/api/static", request.Path)
+		require.Equal(t, "0", request.Query().Get("value"))
+	case <-time.After(3 * time.Second):
+		t.Fatal("new command did not arrive")
+	}
+}
+
+func TestSlaveCommandRetriesHTTPFailures(t *testing.T) {
+	for _, failure := range []string{"server error", "lost response", "truncated response"} {
+		t.Run(failure, func(t *testing.T) {
+			var calls atomic.Int32
+			query := "name=show&slaveStartTimeMicro=123456789"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.RawQuery != query {
+					t.Errorf("retry changed command: %s", r.URL.RawQuery)
+				}
+				if calls.Add(1) == 1 {
+					switch failure {
+					case "server error":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case "lost response":
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						conn.Close()
+					case "truncated response":
+						w.Header().Set("Content-Length", "100")
+						w.Write([]byte("partial"))
+					}
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			require.NoError(t, sendSlaveCommand(t.Context(), commandTestSlave(server), "/api/playSlave", query))
+			require.EqualValues(t, 2, calls.Load())
+		})
 	}
 }

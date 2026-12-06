@@ -16,6 +16,55 @@ import (
 
 type mockAudioPlayer struct{}
 
+func TestEditorURL(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, url, origin string
+	}{
+		{"default", "", "https://shimmer.brisebois.dev", "https://shimmer.brisebois.dev"},
+		{"local", "http://localhost:5173", "http://localhost:5173", "http://localhost:5173"},
+		{"path", "https://example.com/editor/", "https://example.com/editor/", "https://example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := newTestConfig(t, gomas.Flags{}, map[string]string{"GOMAS_EDITOR_URL": tc.env}, `data_dir = "/data"`)
+			require.Equal(t, tc.url, config.EditorURL())
+			fs := gomas.NewGomasMemFS()
+			require.NoError(t, fs.MkdirAll("/data/songs", 0755))
+			handler, err := gomas.NewServerHandler(config, gomas.BuildInfo{}, nil, gomas.NewStorage(fs, config), &gomas.SlaveRegistry{})
+			require.NoError(t, err)
+			page := httptest.NewRecorder()
+			handler.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
+			require.Equal(t, http.StatusOK, page.Code)
+			require.Contains(t, page.Body.String(), `const shimmerURL = "`+tc.url+`";`)
+
+			for _, origin := range []string{tc.origin, "https://unrelated.example"} {
+				req := httptest.NewRequest(http.MethodOptions, "/api/shows/show/data", nil)
+				req.Header.Set("Origin", origin)
+				req.Header.Set("Access-Control-Request-Method", "PUT")
+				req.Header.Set("Access-Control-Request-Headers", "content-type")
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, req)
+				if origin == tc.origin {
+					require.Equal(t, origin, response.Header().Get("Access-Control-Allow-Origin"))
+					require.Equal(t, "PUT", response.Header().Get("Access-Control-Allow-Methods"))
+					require.Equal(t, "Content-Type", response.Header().Get("Access-Control-Allow-Headers"))
+				} else {
+					require.Empty(t, response.Header().Get("Access-Control-Allow-Origin"))
+				}
+			}
+		})
+	}
+}
+
+func TestInvalidEditorURL(t *testing.T) {
+	for _, value := range []string{"/editor", "javascript:alert(1)", "https://"} {
+		t.Run(value, func(t *testing.T) {
+			config := newTestConfig(t, gomas.Flags{}, map[string]string{"GOMAS_EDITOR_URL": value}, `data_dir = "/data"`)
+			_, err := gomas.NewServerHandler(config, gomas.BuildInfo{}, nil, nil, &gomas.SlaveRegistry{})
+			require.ErrorContains(t, err, "GOMAS_EDITOR_URL")
+		})
+	}
+}
+
 func TestHTMLPages(t *testing.T) {
 	config := newTestConfig(t, gomas.Flags{}, nil, `data_dir = "/data"
 role = "master"`)

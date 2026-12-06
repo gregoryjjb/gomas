@@ -23,6 +23,13 @@ import (
 
 const slaveService = "_gomas._tcp"
 
+const (
+	slaveCommandTimeout = 30 * time.Second
+	slaveRequestTimeout = 10 * time.Second
+	slaveConnectTimeout = 3 * time.Second
+	slaveRetryDelay     = 500 * time.Millisecond
+)
+
 // Slave describes the addresses and HTTP port of a discovered service.
 type Slave struct {
 	Hostname string
@@ -33,9 +40,10 @@ type Slave struct {
 // SlaveRegistry is keyed by full DNS-SD service instance name.
 // Only the master discovers peers and sends commands. Its zero value is usable.
 type SlaveRegistry struct {
-	mu         sync.RWMutex
-	slaves     map[string]Slave
-	masterPort int
+	mu            sync.RWMutex
+	slaves        map[string]Slave
+	masterPort    int
+	commandCancel context.CancelFunc
 }
 
 // Snapshot returns a copy of the currently discovered slaves.
@@ -73,14 +81,23 @@ func (s *SlaveRegistry) Static(ctx context.Context, state bool) {
 	if state {
 		value = "1"
 	}
-	s.send(ctx, "/api/static", url.Values{"value": {value}})
+	s.send(ctx, "/api/static", url.Values{
+		"value": {value}, "commandTimeMicro": {MarshalStartTime(time.Now())},
+	})
 }
 
 func (s *SlaveRegistry) send(ctx context.Context, path string, query url.Values) {
+	s.mu.Lock()
+	if s.commandCancel != nil {
+		s.commandCancel()
+	}
+	ctx, s.commandCancel = context.WithCancel(ctx)
+	s.mu.Unlock()
+
 	encoded := query.Encode()
 	for service, slave := range s.Snapshot() {
 		go func() {
-			if err := sendSlaveCommand(ctx, slave, path, encoded); err != nil {
+			if err := sendSlaveCommand(ctx, slave, path, encoded); err != nil && !errors.Is(err, context.Canceled) {
 				log.Error().Err(err).Str("service", service).Str("path", path).
 					Msg("Failed to notify slave")
 			}
@@ -88,32 +105,38 @@ func (s *SlaveRegistry) send(ctx context.Context, path string, query url.Values)
 	}
 }
 
-// Try alternative addresses only while connecting. Once connected, an HTTP
-// failure must not replay a command that the slave may already have processed.
+// Retries preserve the timestamp so slaves can discard duplicate commands.
 func sendSlaveCommand(ctx context.Context, slave Slave, path, query string) error {
 	if len(slave.Addrs) == 0 {
 		return errors.New("slave has no addresses")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, slaveCommandTimeout)
 	defer cancel()
+	for {
+		attempt, cancel := context.WithTimeout(ctx, slaveRequestTimeout)
+		retry, err := sendSlaveCommandAttempt(attempt, slave, path, query)
+		cancel()
+		if err == nil || !retry {
+			return err
+		}
+		log.Debug().Err(err).Msg("Slave command failed; retrying")
+		timer := time.NewTimer(slaveRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
+func sendSlaveCommandAttempt(ctx context.Context, slave Slave, path, query string) (bool, error) {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			dialer := net.Dialer{Timeout: time.Second}
-			var failures []error
-			for _, addr := range slave.Addrs {
-				endpoint := netip.AddrPortFrom(addr, uint16(slave.Port)).String()
-				conn, err := dialer.DialContext(ctx, network, endpoint)
-				if err == nil {
-					return conn, nil
-				}
-				failures = append(failures, err)
-				if ctx.Err() != nil {
-					break
-				}
-			}
-			return nil, errors.Join(failures...)
+		DialContext: func(_ context.Context, network, _ string) (net.Conn, error) {
+			// Transport detaches its dial context from request cancellation. Use
+			// our command context so a newer command also stops pending retries.
+			return dialSlave(ctx, slave, network, new(net.Dialer).DialContext)
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -131,18 +154,38 @@ func sendSlaveCommand(ctx context.Context, slave Slave, path, query string) erro
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("slave returned %s", resp.Status)
+		return resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests,
+			fmt.Errorf("slave returned %s", resp.Status)
 	}
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	return err
+	return true, err
+}
+
+// Try each advertised address once; the HTTP request loop handles retries.
+func dialSlave(ctx context.Context, slave Slave, network string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	var failures []error
+	for _, addr := range slave.Addrs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attempt, cancel := context.WithTimeout(ctx, slaveConnectTimeout)
+		endpoint := netip.AddrPortFrom(addr, uint16(slave.Port)).String()
+		conn, err := dial(attempt, network, endpoint)
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		failures = append(failures, err)
+	}
+	return nil, errors.Join(failures...)
 }
 
 // Start enables discovery for the configured role. The returned stop function
