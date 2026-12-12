@@ -160,7 +160,11 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 	r.Use(middleware.Compress(5))
 	r.Use(LoggerMiddleware(&log.Logger))
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins: []string{editorURL.Scheme + "://" + editorURL.Host},
+		AllowedOrigins: []string{
+			editorURL.Scheme + "://" + editorURL.Host,
+			"https://shimmer.brisebois.dev",
+			"http://localhost:5173",
+		},
 		AllowedMethods: []string{"GET", "POST", "PUT"},
 	}))
 

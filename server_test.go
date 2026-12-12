@@ -36,18 +36,25 @@ func TestEditorURL(t *testing.T) {
 			require.Equal(t, http.StatusOK, page.Code)
 			require.Contains(t, page.Body.String(), `const shimmerURL = "`+tc.url+`";`)
 
-			for _, origin := range []string{tc.origin, "https://unrelated.example"} {
+			for _, origin := range []string{tc.origin, "https://shimmer.brisebois.dev", "http://localhost:5173", "https://unrelated.example"} {
+				get := httptest.NewRequest(http.MethodGet, "/api", nil)
+				get.Header.Set("Origin", origin)
+				getResponse := httptest.NewRecorder()
+				handler.ServeHTTP(getResponse, get)
+				require.Equal(t, http.StatusOK, getResponse.Code)
 				req := httptest.NewRequest(http.MethodOptions, "/api/shows/show/data", nil)
 				req.Header.Set("Origin", origin)
 				req.Header.Set("Access-Control-Request-Method", "PUT")
 				req.Header.Set("Access-Control-Request-Headers", "content-type")
 				response := httptest.NewRecorder()
 				handler.ServeHTTP(response, req)
-				if origin == tc.origin {
+				if origin != "https://unrelated.example" {
+					require.Equal(t, origin, getResponse.Header().Get("Access-Control-Allow-Origin"))
 					require.Equal(t, origin, response.Header().Get("Access-Control-Allow-Origin"))
 					require.Equal(t, "PUT", response.Header().Get("Access-Control-Allow-Methods"))
 					require.Equal(t, "Content-Type", response.Header().Get("Access-Control-Allow-Headers"))
 				} else {
+					require.Empty(t, getResponse.Header().Get("Access-Control-Allow-Origin"))
 					require.Empty(t, response.Header().Get("Access-Control-Allow-Origin"))
 				}
 			}
