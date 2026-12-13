@@ -1,514 +1,64 @@
 package main
 
-import (
-	"context"
-	"errors"
-	"fmt"
-	"io"
-	"slices"
-	"strconv"
-	"sync"
-	"time"
-
-	"github.com/rs/zerolog/log"
-	"github.com/spf13/afero"
-)
-
-// A simple command consists only of a command name with no variable information
-type simpleCommand string
-
-const (
-	CommandPlayAll simpleCommand = "playall"
-	CommandNext    simpleCommand = "next"
-)
-
-func (pc simpleCommand) String() string {
-	return string(pc)
-}
-
-type commandPlay struct {
-	id        string
-	startedAt time.Time
-}
-
-func (c commandPlay) String() string {
-	return fmt.Sprintf("play(%q, %v)", c.id, c.startedAt)
-}
-
-type commandStatic bool
-
-func (c commandStatic) String() string {
-	s := "off"
-	if c {
-		s = "on"
-	}
-
-	return fmt.Sprintf("static(%s)", s)
-}
-
-type PlayerMessage interface {
-	fmt.Stringer
-}
-
-type Player struct {
-	commandChannel chan PlayerMessage
-	internals      *playerInternals
-}
-
-func NewPlayer(ctx context.Context, config *Config, storage PlayerStorage, audio AudioPlayer, gpio GPIO, slaves *SlaveRegistry) *Player {
-	ch := make(chan PlayerMessage)
-	// go workerLoop(ch, state)
-	pi := newPlayerInternals(ctx, config, storage, audio, gpio, slaves)
-	go pi.run(ctx, ch)
-
-	return &Player{
-		commandChannel: ch,
-		internals:      pi,
-	}
-}
-
-func (p *Player) Play(id string) {
-	p.commandChannel <- commandPlay{
-		id: id,
-	}
-}
-
-func (p *Player) PlaySlave(id string, startTime time.Time) {
-	p.commandChannel <- commandPlay{
-		id:        id,
-		startedAt: startTime,
-	}
-}
-
-func (p *Player) PlayAll() {
-	p.commandChannel <- CommandPlayAll
-}
-
-func (p *Player) Static(state bool) {
-	p.commandChannel <- commandStatic(state)
-}
-
-func (p *Player) Next() {
-	p.commandChannel <- CommandNext
-}
-
-func (p *Player) State() string {
-	p.internals.stateMu.RLock()
-	defer p.internals.stateMu.RUnlock()
-
-	switch p.internals.state {
-	case StateIdle:
-		return "idle"
-
-	case StatePlaying:
-		return "playing"
-
-	case StateResting:
-		return "resting"
-
-	case StateDead:
-		return "dead"
-
-	default:
-		return "invalid"
-	}
-}
-
-//////////////////////////////////
-// State machine
-
-type AudioPlayer interface {
-	Play(io.ReadCloser) (time.Time, error)
-	Stop()
-	Close()
-}
-
-type PlayerState int32
-
-const (
-	StateIdle PlayerState = iota
-	StatePlaying
-	StateResting // Waiting in between songs
-	StateDead
-)
-
-// Dependencies
+import "time"
 
 type GPIO interface {
 	Execute(map[string]bool)
 	SetAll(bool)
 }
 
-type PlayerStorage interface {
-	ReadShowData(name string) (ShowData, error)
-	ShowHash(name string) (string, error)
-	ReadAudio(name string) (afero.File, error)
-	ListShows() ([]string, error)
+// LightSequence is immutable and can be replayed from the slave cache.
+// The end time includes lighting tracks assigned to other devices.
+type LightSequence struct {
+	Tracks           map[string][]ShowKeyframe
+	LastKeyframeTime float64
 }
 
-type playerInternals struct {
-	// Dependencies
-	ctx     context.Context
-	storage PlayerStorage
-	config  *Config
-	audio   AudioPlayer
-	slaves  *SlaveRegistry
-	gpio    GPIO
-
-	runOnce sync.Once
-
-	stateMu   sync.RWMutex
-	state     PlayerState
-	startTime time.Time
-	queue     CircularList[string]
-
-	keyframes        map[string][]ShowKeyframe
-	keyframeIndex    map[string]int
-	lastKeyframeTime float64
-
-	// This is only a field here instead of a local variable
-	// so we can reuse the same memory every frame
-	gpioFrame map[string]bool
+// Player owns the cursors for one run. The controller calls it from a single
+// goroutine, regardless of where the sequence came from.
+type Player struct {
+	gpio   GPIO
+	start  time.Time
+	end    float64
+	tracks []playingTrack
+	frame  map[string]bool
 }
 
-func newPlayerInternals(ctx context.Context, config *Config, storage PlayerStorage, audio AudioPlayer, gpio GPIO, slaves *SlaveRegistry) *playerInternals {
-	return &playerInternals{
-		ctx:     ctx,
-		storage: storage,
-		config:  config,
-		audio:   audio,
-		slaves:  slaves,
-		gpio:    gpio,
-
-		state: StateIdle,
-	}
+type playingTrack struct {
+	name      string
+	remaining []ShowKeyframe
 }
 
-func (pi *playerInternals) run(ctx context.Context, ch chan PlayerMessage) {
-	pi.runOnce.Do(func() {
-		defer func() {
-			pi.stateMu.Lock()
-			defer pi.stateMu.Unlock()
-
-			pi.clearCurrentShow()
-			pi.clearQueue()
-			pi.state = StateDead
-			pi.audio.Stop()
-			pi.audio.Close()
-		}()
-
-		fps := pi.config.FramesPerSecond()
-		ticker := time.NewTicker(time.Second / time.Duration(fps))
-		defer ticker.Stop()
-
-		for {
-			select {
-			// Context cancelled
-			case <-ctx.Done():
-				log.Info().Err(ctx.Err()).Msg("Player aborting due to context")
-				return
-
-			// Received a command message
-			case msg := <-ch:
-				if err := pi.handleMessage(msg); err != nil {
-					log.Err(err).Stringer("command", msg).Msg("Error handling message")
-				}
-
-			// Time for a loop iteration
-			case <-ticker.C:
-				if err := pi.loopIteration(); err != nil {
-					log.Err(err).Msg("Player loop encountered an error")
-				}
-			}
-		}
-	})
+func (p *Player) Play(sequence *LightSequence, start time.Time) {
+	p.gpio.SetAll(false)
+	p.start = start
+	p.end = sequence.LastKeyframeTime + 1 // One second after the final lighting cue.
+	p.tracks = make([]playingTrack, 0, len(sequence.Tracks))
+	for name, cues := range sequence.Tracks {
+		p.tracks = append(p.tracks, playingTrack{name, cues})
+	}
+	p.frame = make(map[string]bool, len(p.tracks))
 }
 
-func (pi *playerInternals) handleMessage(msg PlayerMessage) error {
-	// Locking the mutex on every loop iteration is very lazy and slow, but it's
-	// easy. Ideally we would lock only when reading or writing the state fields.
-	pi.stateMu.Lock()
-	defer pi.stateMu.Unlock()
-
-	log.Info().Stringer("command", msg).Msg("Received message")
-
-	switch msg := msg.(type) {
-	case commandPlay:
-		pi.clearCurrentShow()
-		pi.clearQueue()
-		if err := pi.playShow(msg.id, msg.startedAt); err != nil {
-			return fmt.Errorf("playShow: %w", err)
-		}
-
-	case commandStatic:
-		pi.enterIdle(bool(msg))
-
-	case simpleCommand:
-		switch msg {
-		case CommandPlayAll:
-			pi.clearCurrentShow()
-			pi.clearQueue()
-			if err := pi.playAllShows(); err != nil {
-				return fmt.Errorf("playAllShows: %w", err)
-			}
-
-		case CommandNext:
-			if err := pi.playNextShow(); err != nil {
-				return fmt.Errorf("playNextShow: %w", err)
-			}
-		}
-	default:
-		return fmt.Errorf("received invalid message: %v", msg)
-	}
-
-	return nil
+func (p *Player) Static(on bool) {
+	p.tracks = nil
+	p.gpio.SetAll(on)
 }
 
-func (pi *playerInternals) loopIteration() error {
-	// Locking the mutex on every loop iteration is very lazy and slow, but it's
-	// easy. Ideally we would lock only when reading or writing the state fields.
-	pi.stateMu.Lock()
-	defer pi.stateMu.Unlock()
-
-	// Handle actions required by current state
-	switch pi.state {
-	case StatePlaying:
-		done, err := pi.executeKeyframe()
-		if err != nil {
-			return err
-		} else if done {
-			log.Print("End of current show keyframes reached")
-			pi.handleShowEnd()
-		}
-
-	case StateResting:
-		t := time.Since(pi.startTime)
-		if t >= pi.config.RestPeriod() {
-			pi.playNextShow()
+// Tick applies only the last due value per track, even on a late start.
+// It reports whether the sequence has finished.
+func (p *Player) Tick(now time.Time, bias time.Duration) bool {
+	secs := (now.Sub(p.start) - bias).Seconds()
+	clear(p.frame)
+	for i := range p.tracks {
+		track := &p.tracks[i]
+		for len(track.remaining) > 0 && track.remaining[0].Timestamp <= secs {
+			p.frame[track.name] = track.remaining[0].Value > 0
+			track.remaining = track.remaining[1:]
 		}
 	}
-
-	return nil
-}
-
-// executeKeyframe wirtes a keyframe to gpio based on
-// how much time has passed since the start
-func (pi *playerInternals) executeKeyframe() (bool, error) {
-	bias := pi.config.Bias()
-	t := time.Since(pi.startTime)
-	secs := (t - bias).Seconds()
-
-	clear(pi.gpioFrame)
-
-	for trackID, keyframes := range pi.keyframes {
-		for {
-			index := pi.keyframeIndex[trackID]
-			if index >= len(keyframes) {
-				break
-			}
-
-			next := &keyframes[index]
-			if next.Timestamp <= secs {
-				pi.gpioFrame[trackID] = next.Value > 0
-				pi.keyframeIndex[trackID] += 1
-			} else {
-				break
-			}
-		}
+	if len(p.frame) != 0 {
+		p.gpio.Execute(p.frame)
 	}
-
-	if len(pi.gpioFrame) > 0 {
-		pi.gpio.Execute(pi.gpioFrame)
-	}
-
-	// 1 second extra buffer before ending song
-	return secs > pi.lastKeyframeTime+1.0, nil
-}
-
-func (pi *playerInternals) clearCurrentShow() {
-	pi.audio.Stop()
-	pi.keyframes = nil
-	pi.lastKeyframeTime = 0
-
-	for k := range pi.keyframeIndex {
-		pi.keyframeIndex[k] = 0
-	}
-}
-
-func (pi *playerInternals) clearQueue() {
-	pi.queue.Clear()
-}
-
-func (pi *playerInternals) enterIdle(state bool) {
-	log.Debug().Bool("idle_state", state).Msg("Entering idle")
-
-	pi.clearCurrentShow()
-	pi.clearQueue()
-
-	pi.state = StateIdle
-
-	pi.gpio.SetAll(state)
-
-	if pi.config.Role() == RoleMaster {
-		pi.slaves.Static(pi.ctx, state)
-	}
-}
-
-func (pi *playerInternals) playShow(id string, startedAt time.Time) error {
-	data, err := pi.storage.ReadShowData(id)
-	if err != nil {
-		return err
-	}
-
-	var hash string
-	if startedAt.IsZero() && pi.config.Role() == RoleMaster {
-		hash, err = pi.storage.ShowHash(id)
-		if err != nil {
-			return err
-		}
-		if hash == "" {
-			return fmt.Errorf("show %q %w", id, ErrNotExist)
-		}
-	}
-
-	tracks := pi.config.Tracks()
-
-	flat := make(map[string][]ShowKeyframe)
-	pi.lastKeyframeTime = 0
-
-	var availableTrackIDs []string
-
-	for name, track := range data.Tracks {
-		if name == BeatTrackID {
-			continue
-		}
-		availableTrackIDs = append(availableTrackIDs, name)
-		if slices.Contains(tracks, name) {
-			flat[name] = track.Keyframes
-		}
-
-		// Include all lighting tracks in the duration, even unmapped ones.
-		if len(track.Keyframes) > 0 {
-			lastKeyframe := track.Keyframes[len(track.Keyframes)-1]
-			if lastKeyframe.Timestamp > pi.lastKeyframeTime {
-				pi.lastKeyframeTime = lastKeyframe.Timestamp
-			}
-		}
-	}
-
-	pi.keyframes = flat
-	pi.keyframeIndex = make(map[string]int, len(pi.keyframes))
-	for track := range pi.keyframes {
-		pi.keyframeIndex[track] = 0
-	}
-
-	pi.gpioFrame = make(map[string]bool, len(tracks))
-
-	log.Debug().Int("keyframe_count", len(pi.keyframes)).Msg("Loaded keyframes")
-	if len(pi.keyframes) == 0 {
-
-		log.Warn().
-			Str("show_id", id).
-			Strs("available_tracks", availableTrackIDs).
-			Msg("No available tracks matched the configured tracks; no GPIO events will play")
-	}
-
-	pi.gpio.SetAll(false)
-
-	if !startedAt.IsZero() {
-		pi.startTime = startedAt
-	} else {
-		audio, err := pi.storage.ReadAudio(id)
-		if err != nil {
-			return err
-		}
-
-		pi.startTime, err = pi.audio.Play(audio)
-		if err != nil {
-			return err
-		}
-
-		if pi.config.Role() == RoleMaster {
-			pi.slaves.Play(pi.ctx, id, hash, pi.startTime)
-		}
-	}
-
-	pi.state = StatePlaying
-
-	log.Info().
-		Str("id", id).
-		Time("start_time", pi.startTime).
-		Bool("slave", !startedAt.IsZero()).
-		Msg("Started playing show")
-
-	return nil
-}
-
-func (pi *playerInternals) playNextShow() error {
-	pi.clearCurrentShow()
-
-	if pi.queue.Length() > 0 {
-		pi.queue.Advance()
-		if err := pi.playShow(pi.queue.Current(), time.Time{}); err != nil {
-			return err
-		}
-	} else {
-		pi.enterIdle(true)
-	}
-
-	return nil
-}
-
-func (pi *playerInternals) playAllShows() error {
-	shows, err := pi.storage.ListShows()
-	if err != nil {
-		return fmt.Errorf("cannot play all: %e", err)
-	}
-	if len(shows) == 0 {
-		return errors.New("cannot play all: no playable shows found")
-	}
-
-	pi.queue.Replace(shows)
-	if err := pi.playShow(pi.queue.Current(), time.Time{}); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (pi *playerInternals) handleShowEnd() {
-	pi.clearCurrentShow()
-
-	if pi.queue.Length() > 0 {
-		log.Info().
-			Str("period", pi.config.RestPeriod().String()).
-			Str("next_up", pi.queue.PeekNext()).
-			Msg("Resting")
-
-		// Since the slaves are playing only a single song,
-		// they will enter idle and set the pins on that way
-		pi.gpio.SetAll(true)
-
-		pi.state = StateResting
-		pi.startTime = time.Now()
-	} else {
-		// No more items in queue, stop
-		pi.enterIdle(true)
-	}
-}
-
-func MarshalStartTime(t time.Time) string {
-	return strconv.FormatInt(t.UnixMicro(), 10)
-}
-
-func UnmarshalStartTime(s string) (time.Time, error) {
-	if s == "" {
-		return time.Time{}, nil
-	}
-
-	micros, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return time.Time{}, err
-	}
-
-	return time.UnixMicro(micros), nil
+	return secs > p.end
 }

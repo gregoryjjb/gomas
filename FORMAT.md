@@ -7,7 +7,8 @@ Gomas stores these files under `data_dir/songs/<show name>/`.
 Gomas supports only version 3. The version is the string `"3"`, not the number
 `3`. Unversioned documents and all other versions, including version 2, are
 rejected without migration. The Go model and decoder are in
-[format.go](format.go); playback is in [player.go](player.go).
+[format.go](format.go). The [controller](controller.go) coordinates audio and
+playlists. The [player](player.go) applies lighting cues to GPIO.
 
 ## JSON structure
 
@@ -96,7 +97,33 @@ controller's configured channel names. Although empty track maps are valid v3 da
 the show-data PUT endpoint rejects them to prevent accidentally overwriting a show.
 
 `GET /api/shows/{name}/data?raw=true` returns the stored bytes unchanged.
-Slaves verify the downloaded hash and format before saving the raw bytes.
+
+## Filtered playback
+
+Go and ESP32 slaves use the original show hash in the play command to
+identify a cached revision. On a miss they request just their lighting tracks with
+`GET /api/shows/Song/playback?track=Roof%201&track=Roof%202`. Use one
+URL-encoded `track` parameter per case-sensitive name. The server keeps
+the first occurrence of each name in request order. Missing tracks have
+zero cues. Omit all `track` parameters to request timing only. Blank names and `Beat`
+are invalid. The active show uses the exact revision that started playing,
+including when a new edit is saved. Other shows are read on demand.
+
+The response is `application/octet-stream` with little-endian numbers.
+Times are binary64 seconds as in the Go player. Each record preserves its
+original position among cues with equal timestamps.
+
+| Field, in wire order | Encoding |
+| --- | --- |
+| Format | Four ASCII bytes `GOM1` |
+| Last lighting cue | Float64 maximum timestamp across all non-Beat tracks, or zero. The player adds the usual one-second tail |
+| One entry per distinct requested track | Uint32 byte length, UTF-8 name, uint32 cue count, then that many cues |
+| Each cue within an entry | Float64 timestamp and one byte, 1 if the original value was positive and 0 otherwise |
+
+The response ends after the requested entries. It contains no hashes or
+checksum. Each slave decodes the response and caches the result in RAM.
 
 [testdata/show-v3.json](testdata/show-v3.json) covers named channels, empty tracks,
 locking, selection, updated timestamps, and Beat markers.
+[The corresponding wire fixture](testdata/playback.hex) is checked by
+both the Go and Rust tests.

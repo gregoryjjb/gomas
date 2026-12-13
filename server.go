@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -13,14 +10,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -100,8 +93,8 @@ func FileServer(r chi.Router, path string, root http.FileSystem) {
 	})
 }
 
-func StartServer(ctx context.Context, config *Config, buildInfo BuildInfo, player *Player, storage *Storage, registry *SlaveRegistry) error {
-	handler, err := NewServerHandler(config, buildInfo, player, storage, registry)
+func StartServer(ctx context.Context, config *Config, buildInfo BuildInfo, controller *Controller, storage *Storage, registry *SlaveRegistry) error {
+	handler, err := NewServerHandler(config, buildInfo, controller, storage, registry)
 	if err != nil {
 		return err
 	}
@@ -129,7 +122,7 @@ func StartServer(ctx context.Context, config *Config, buildInfo BuildInfo, playe
 }
 
 // NewServerHandler constructs the routes shared by production and test servers.
-func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, storage *Storage, registry *SlaveRegistry) (http.Handler, error) {
+func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controller, storage *Storage, registry *SlaveRegistry) (http.Handler, error) {
 	// Ensure templates parse correctly
 	_, err := GetTemplates()
 	if err != nil {
@@ -316,6 +309,8 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 		return storage.ExportShmr(name, w)
 	})
 
+	get("/api/shows/{name}/playback", playbackHandler(controller, storage))
+
 	// GET show data in JSON format
 	get("/api/shows/{name}/data", func(w http.ResponseWriter, r *http.Request) error {
 		name := chi.URLParam(r, "name")
@@ -404,160 +399,26 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 			return err
 		}
 
-		player.Play(name)
+		controller.Play(name)
 
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
 
-	// Shared by play and static commands. Check again after downloading so a
-	// slow older play cannot overwrite a newer command or its show data.
-	var slaveCommandMu sync.Mutex
-	var lastSlaveCommand time.Time
-	get("/api/playSlave", func(w http.ResponseWriter, r *http.Request) error {
-		if config.Role() != RoleSlave {
-			return fmt.Errorf("%w: slave role required, found: %q", ErrValidation, config.Role())
-		}
-
-		query := r.URL.Query()
-		name := query.Get("name")
-		if err := ValidateShowName(name); err != nil {
-			return err
-		}
-		hash := query.Get("sha256")
-		digest, err := hex.DecodeString(hash)
-		if err != nil || len(digest) != 32 {
-			return fmt.Errorf("%w: sha256 must be a 64-character hex digest", ErrValidation)
-		}
-		hash = strings.ToLower(hash)
-
-		startTimeStr := query.Get("slaveStartTimeMicro")
-		if startTimeStr == "" {
-			return fmt.Errorf("%w: slaveStartTimeMicro is required", ErrValidation)
-		}
-		startTime, err := UnmarshalStartTime(startTimeStr)
-		if err != nil || startTime.IsZero() {
-			return fmt.Errorf("%w: slaveStartTimeMicro must be a valid Unix microsecond timestamp", ErrValidation)
-		}
-
-		masterPort, err := strconv.Atoi(query.Get("masterPort"))
-		if err != nil || masterPort < 1 || masterPort > 65535 {
-			return fmt.Errorf("%w: masterPort must be between 1 and 65535", ErrValidation)
-		}
-		remote, err := netip.ParseAddrPort(r.RemoteAddr)
-		if err != nil {
-			return fmt.Errorf("%w: invalid master remote address: %v", ErrValidation, err)
-		}
-		masterURL := url.URL{
-			Scheme: "http",
-			Host:   netip.AddrPortFrom(remote.Addr(), uint16(masterPort)).String(),
-		}
-
-		slaveCommandMu.Lock()
-		stale := !startTime.After(lastSlaveCommand)
-		slaveCommandMu.Unlock()
-		if stale {
-			w.WriteHeader(http.StatusNoContent)
-			return nil
-		}
-
-		var downloaded []byte
-		localHash, err := storage.ShowHash(name)
-		if err != nil {
-			return err
-		}
-		if localHash != hash {
-			masterURL.Path = "/api/shows/" + name + "/data"
-			masterURL.RawQuery = "raw=true"
-			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, masterURL.String(), nil)
-			if err != nil {
-				return err
-			}
-			client := &http.Client{Timeout: 5 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("download show data: %w", err)
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				return fmt.Errorf("download show data: master returned %s", resp.Status)
-			}
-			raw, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return fmt.Errorf("read downloaded show data: %w", err)
-			}
-			downloadHash := sha256.Sum256(raw)
-			if !bytes.Equal(downloadHash[:], digest) {
-				return fmt.Errorf("downloaded show %q does not match the requested sha256", name)
-			}
-			if _, err := DecodeShow(bytes.NewReader(raw)); err != nil {
-				return fmt.Errorf("invalid downloaded show data: %w", err)
-			}
-			downloaded = raw
-		}
-
-		slaveCommandMu.Lock()
-		defer slaveCommandMu.Unlock()
-		if !startTime.After(lastSlaveCommand) {
-			w.WriteHeader(http.StatusNoContent)
-			return nil
-		}
-		if err := r.Context().Err(); err != nil {
-			return err
-		}
-		if downloaded != nil {
-			if err := storage.WriteRawShowData(name, bytes.NewReader(downloaded)); err != nil {
-				return fmt.Errorf("save downloaded show data: %w", err)
-			}
-		}
-		player.PlaySlave(name, startTime)
-		lastSlaveCommand = startTime
-		w.WriteHeader(http.StatusNoContent)
-		return nil
-	})
+	commands := &slaveCommands{config: config, controller: controller}
+	get("/api/playSlave", commands.play)
+	get("/api/static", commands.static)
 
 	// Play all shows
 	get("/api/playall", func(w http.ResponseWriter, r *http.Request) error {
-		player.PlayAll()
-		w.WriteHeader(http.StatusNoContent)
-		return nil
-	})
-
-	// Set static state
-	get("/api/static", func(w http.ResponseWriter, r *http.Request) error {
-		state := r.URL.Query().Get("value") == "1"
-		if timestamp, ok := r.URL.Query()["commandTimeMicro"]; ok {
-			if config.Role() != RoleSlave {
-				return fmt.Errorf("%w: slave role required", ErrValidation)
-			}
-			commandTime, err := UnmarshalStartTime(timestamp[0])
-			if err != nil || commandTime.IsZero() {
-				return fmt.Errorf("%w: commandTimeMicro must be a valid Unix microsecond timestamp", ErrValidation)
-			}
-			slaveCommandMu.Lock()
-			defer slaveCommandMu.Unlock()
-			if !commandTime.After(lastSlaveCommand) {
-				w.WriteHeader(http.StatusNoContent)
-				return nil
-			}
-			if err := r.Context().Err(); err != nil {
-				return err
-			}
-			player.Static(state)
-			lastSlaveCommand = commandTime
-			w.WriteHeader(http.StatusNoContent)
-			return nil
-		}
-
-		player.Static(state)
-
+		controller.PlayAll()
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
 
 	// Play next show in the queue
 	get("/api/next", func(w http.ResponseWriter, r *http.Request) error {
-		player.Next()
+		controller.Next()
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
@@ -592,7 +453,7 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, player *Player, stora
 		return nil
 	})
 
-	r.Get("/ws", createWebsocketHandler(player))
+	r.Get("/ws", createWebsocketHandler())
 
 	staticFS, err := GetStaticFS()
 	if err != nil {

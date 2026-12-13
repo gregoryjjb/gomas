@@ -136,9 +136,9 @@ tracks = ["Roof 1"]`,
 		Version: "0.0.0",
 	}
 	storage := gomas.NewStorage(fs, config)
-	player := gomas.NewPlayer(ctx, config, storage, mockAudioPlayer{}, mockGPIO{}, &gomas.SlaveRegistry{})
+	controller := gomas.NewController(ctx, config, storage, mockAudioPlayer{}, mockGPIO{}, &gomas.SlaveRegistry{})
 
-	handler, err := gomas.NewServerHandler(config, buildInfo, player, storage, &gomas.SlaveRegistry{})
+	handler, err := gomas.NewServerHandler(config, buildInfo, controller, storage, &gomas.SlaveRegistry{})
 	require.NoError(t, err)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)

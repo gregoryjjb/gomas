@@ -100,9 +100,9 @@ func run(ctx context.Context, args []string, getEnv GetEnver, fs GomasFS) error 
 	}
 
 	registry := &SlaveRegistry{}
-	player := NewPlayer(ctx, config, storage, audio, concreteGPIO{}, registry)
+	controller := NewController(ctx, config, storage, audio, concreteGPIO{}, registry)
 
-	return StartServer(ctx, config, buildInfo, player, storage, registry)
+	return StartServer(ctx, config, buildInfo, controller, storage, registry)
 }
 
 type Flags struct {

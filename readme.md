@@ -64,9 +64,13 @@ tracks = ["Roof 1", "Roof 2", "Roof 1"]
 
 ## Linking multiple instances
 
-Set `role = "master"` on one instance and `role = "slave"` on the rest. The devices will auto-discover each other, and the master will send commands to the slaves to keep them in sync. Both instances must listen on a LAN address (for example, set `HOST=0.0.0.0`); slaves need to reach the master to download show data.
+(TODO this is slop, rewrite)
 
-Playback commands use `/api/playSlave` with the query parameters `name`, `sha256` (64 hex characters), `slaveStartTimeMicro` (Unix microseconds), and `masterPort` (the master's actual HTTP listening port). The slave derives the master's IP from the incoming connection. Missing or different show data is downloaded from the master using `?raw=true`, checked against the requested SHA-256 and validated before saving and playing. Matching local data plays without a download.
+Set `role = "master"` on one instance and `role = "slave"` on the rest. The master discovers slaves and sends them playback commands. Both sides must listen on a LAN address (for example, set `HOST=0.0.0.0`) so slaves can request their lighting tracks from the master.
+
+Playback commands use `/api/playSlave` with the query parameters `name`, `sha256` (64 hex characters), `slaveStartTimeMicro` (Unix microseconds), and `masterPort` (the master's actual HTTP listening port). The slave takes the master's IP from the incoming connection. On a cache miss it downloads [only its assigned tracks](FORMAT.md#filtered-playback) and catches up to the master's start time.
+
+Go slaves keep one decoded sequence per show name in RAM. The hash identifies the show revision. Playing an edited show replaces just that entry. Changing `tracks` invalidates the cache, and restarting the process empties it. There is no fixed show count limit. Remote playback leaves the local show library untouched.
 
 ## Development
 

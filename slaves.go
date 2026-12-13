@@ -337,3 +337,20 @@ func advertiseSlave(address *net.TCPAddr) (*zeroconf.Client, error) {
 		Interfaces(func() ([]net.Interface, error) { return selected, nil }).
 		Publish(service).Open()
 }
+
+func MarshalStartTime(t time.Time) string {
+	return strconv.FormatInt(t.UnixMicro(), 10)
+}
+
+func UnmarshalStartTime(s string) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, nil
+	}
+
+	micros, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	return time.UnixMicro(micros), nil
+}

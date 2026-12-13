@@ -4,11 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"net"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,6 +24,7 @@ func TestPlaySlaveEndpoint(t *testing.T) {
 	digest := sha256.Sum256([]byte(raw))
 	hash := hex.EncodeToString(digest[:])
 	startedAt := time.UnixMicro(123456789)
+	port := timingMaster(t, name)
 	for _, tc := range []struct {
 		name   string
 		param  string
@@ -33,7 +32,6 @@ func TestPlaySlaveEndpoint(t *testing.T) {
 		role   Role
 		remote string
 		status int
-		body   string
 	}{
 		{name: "matching", status: http.StatusNoContent},
 		{name: "uppercase digest", param: "sha256", value: strings.ToUpper(hash), status: http.StatusNoContent},
@@ -63,21 +61,15 @@ func TestPlaySlaveEndpoint(t *testing.T) {
 			}
 			config := &Config{getEnv: func(string) string { return "" }}
 			config.toml.Store(&ConfigTOML{Role: role})
-			storage := &Storage{fs: afero.NewMemMapFs()}
-			require.NoError(t, storage.fs.MkdirAll(filepath.Join(ShowsDir, name), 0755))
-			require.NoError(t, afero.WriteFile(storage.fs, filepath.Join(ShowsDir, name, DataFileName), []byte(raw), 0644))
-			player := &Player{commandChannel: make(chan PlayerMessage, 1)}
-			handler, err := NewServerHandler(config, BuildInfo{}, player, storage, &SlaveRegistry{})
-			require.NoError(t, err)
+			handler, controller := slaveCommandHandler(t, config)
 			query := url.Values{
-				"name": {name}, "sha256": {hash}, "masterPort": {"1225"},
+				"name": {name}, "sha256": {hash}, "masterPort": {strconv.Itoa(port)},
 				"slaveStartTimeMicro": {MarshalStartTime(startedAt)},
 			}
 			if tc.param != "" {
 				query.Set(tc.param, tc.value)
 			}
-			request := httptest.NewRequest(http.MethodGet, "/api/playSlave?"+query.Encode(), nil)
-			request.RemoteAddr = "192.0.2.10:50123"
+			request := slaveRequest("/api/playSlave?" + query.Encode())
 			if tc.remote != "" {
 				request.RemoteAddr = tc.remote
 			}
@@ -86,30 +78,51 @@ func TestPlaySlaveEndpoint(t *testing.T) {
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 			require.Equal(t, tc.status, response.Code, response.Body.String())
-			if tc.body != "" {
-				require.Contains(t, response.Body.String(), tc.body)
-			}
 			if tc.status == http.StatusNoContent {
-				require.Len(t, player.commandChannel, 1)
-				require.Equal(t, commandPlay{id: name, startedAt: startedAt}, <-player.commandChannel)
+				require.Len(t, controller.commandChannel, 1)
+				require.Equal(t, timingCommand(name, startedAt), <-controller.commandChannel)
 			} else {
-				require.Empty(t, player.commandChannel, "rejected requests must not start playback")
+				require.Empty(t, controller.commandChannel, "rejected requests must not start playback")
 			}
 		})
 	}
 }
 
-func slaveCommandHandler(t *testing.T, raw string) (http.Handler, *Storage, *Player) {
-	t.Helper()
+func slaveConfig(tracks ...string) *Config {
 	config := &Config{getEnv: func(string) string { return "" }}
-	config.toml.Store(&ConfigTOML{Role: RoleSlave})
-	storage := &Storage{fs: afero.NewMemMapFs()}
-	require.NoError(t, storage.fs.MkdirAll(filepath.Join(ShowsDir, "show"), 0755))
-	require.NoError(t, afero.WriteFile(storage.fs, filepath.Join(ShowsDir, "show", DataFileName), []byte(raw), 0644))
-	player := &Player{commandChannel: make(chan PlayerMessage, 32)}
-	handler, err := NewServerHandler(config, BuildInfo{}, player, storage, &SlaveRegistry{})
+	config.toml.Store(&ConfigTOML{Role: RoleSlave, Tracks: tracks})
+	return config
+}
+
+func slaveCommandHandler(t *testing.T, config *Config) (http.Handler, *Controller) {
+	t.Helper()
+	controller := &Controller{ctx: t.Context(), commandChannel: make(chan fmt.Stringer, 32)}
+	// Remote commands must work without any local show storage.
+	handler, err := NewServerHandler(config, BuildInfo{}, controller, nil, &SlaveRegistry{})
 	require.NoError(t, err)
-	return handler, storage, player
+	return handler, controller
+}
+
+func timingCommand(name string, start time.Time) commandPlay {
+	return commandPlay{id: name, startedAt: start, sequence: &LightSequence{Tracks: map[string][]ShowKeyframe{}}}
+}
+
+func timingMaster(t *testing.T, name string) int {
+	t.Helper()
+	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/shows/"+name+"/playback" || r.URL.RawQuery != "" {
+			t.Errorf("unexpected timing request: %s", r.URL)
+		}
+		w.Write((&Playback{}).encodeTracks(nil))
+	}))
+	t.Cleanup(master.Close)
+	return commandTestSlave(master).Port
+}
+
+func slaveRequest(path string) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = "127.0.0.1:50123"
+	return req
 }
 
 func slavePlayURL(raw string, timestamp int64, port int) string {
@@ -122,85 +135,102 @@ func slavePlayURL(raw string, timestamp int64, port int) string {
 
 func TestSlaveCommandsDiscardDuplicatesAndOlderTimestamps(t *testing.T) {
 	const raw = `{"version":"3","tracks":{}}`
-	handler, _, player := slaveCommandHandler(t, raw)
+	handler, controller := slaveCommandHandler(t, slaveConfig())
+	port := timingMaster(t, "show")
 	for _, tc := range []struct {
 		url  string
-		want PlayerMessage
+		want fmt.Stringer
 	}{
-		{slavePlayURL(raw, 200, 1225), commandPlay{id: "show", startedAt: time.UnixMicro(200)}},
-		{slavePlayURL(raw, 200, 1225), nil},
-		{slavePlayURL(raw, 100, 1225), nil},
+		{slavePlayURL(raw, 200, port), timingCommand("show", time.UnixMicro(200))},
+		{slavePlayURL(raw, 200, port), nil},
+		{slavePlayURL(raw, 100, port), nil},
 		{"/api/static?value=0&commandTimeMicro=300", commandStatic(false)},
-		{slavePlayURL(raw, 200, 1225), nil},
+		{slavePlayURL(raw, 200, port), nil},
 		{"/api/static?value=1&commandTimeMicro=300", nil},
 		{"/api/static?value=1&commandTimeMicro=250", nil},
-		{slavePlayURL(raw, 400, 1225), commandPlay{id: "show", startedAt: time.UnixMicro(400)}},
+		{slavePlayURL(raw, 400, port), timingCommand("show", time.UnixMicro(400))},
 		{"/api/static?value=1&commandTimeMicro=300", nil},
 	} {
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.url, nil))
+		handler.ServeHTTP(response, slaveRequest(tc.url))
 		require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
 		if tc.want == nil {
-			require.Empty(t, player.commandChannel)
+			require.Empty(t, controller.commandChannel)
 		} else {
-			require.Len(t, player.commandChannel, 1)
-			require.Equal(t, tc.want, <-player.commandChannel)
+			require.Len(t, controller.commandChannel, 1)
+			require.Equal(t, tc.want, <-controller.commandChannel)
 		}
 	}
 }
 
 func TestSlaveConcurrentDuplicateCommands(t *testing.T) {
 	const raw = `{"version":"3","tracks":{}}`
-	handler, _, player := slaveCommandHandler(t, raw)
+	handler, controller := slaveCommandHandler(t, slaveConfig())
+	port := timingMaster(t, "show")
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
 			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, slavePlayURL(raw, 200, 1225), nil))
+			handler.ServeHTTP(response, slaveRequest(slavePlayURL(raw, 200, port)))
 			if response.Code != http.StatusNoContent {
 				t.Errorf("unexpected response: %d %s", response.Code, response.Body.String())
 			}
 		})
 	}
 	wg.Wait()
-	require.Len(t, player.commandChannel, 1)
+	require.Len(t, controller.commandChannel, 1)
 }
 
-func TestSlaveFailedDownloadCanRetrySameTimestamp(t *testing.T) {
-	const old = `{"version":"3","tracks":{}}`
-	const raw = `{"version":"3","tracks":{},"extra":true}`
-	handler, _, player := slaveCommandHandler(t, old)
+func TestSlaveRemapDuringDownload(t *testing.T) {
+	config := slaveConfig("old")
+	handler, controller := slaveCommandHandler(t, config)
 	var downloads atomic.Int32
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if downloads.Add(1) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+			config.toml.Store(&ConfigTOML{Role: RoleSlave, Tracks: []string{"new"}})
 		}
-		w.Write([]byte(raw))
+		w.Write((&Playback{}).encodeTracks(r.URL.Query()["track"]))
 	}))
 	defer master.Close()
-	port := master.Listener.Addr().(*net.TCPAddr).Port
-	for _, status := range []int{http.StatusInternalServerError, http.StatusNoContent, http.StatusNoContent} {
-		request := httptest.NewRequest(http.MethodGet, slavePlayURL(raw, 200, port), nil)
-		request.RemoteAddr = "127.0.0.1:50123"
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, request)
-		require.Equal(t, status, response.Code, response.Body.String())
-	}
+	path := slavePlayURL("revision", 200, commandTestSlave(master).Port)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, slaveRequest(path))
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	require.Empty(t, controller.commandChannel)
+
+	// The master can retry the same timestamp using the new mapping.
+	retry := httptest.NewRecorder()
+	handler.ServeHTTP(retry, slaveRequest(path))
+	require.Equal(t, http.StatusNoContent, retry.Code)
 	require.EqualValues(t, 2, downloads.Load())
-	require.Len(t, player.commandChannel, 1)
+	require.Len(t, controller.commandChannel, 1)
+	tracks := (<-controller.commandChannel).(commandPlay).sequence.Tracks
+	require.Contains(t, tracks, "new")
+	require.NotContains(t, tracks, "old")
 }
 
 func TestSlaveNewerStopSupersedesDownloadingPlay(t *testing.T) {
-	const old = `{"version":"3","tracks":{}}`
+	t.Run("master", func(t *testing.T) {
+		testStopDuringDownload(t, "/api/static?value=0&commandTimeMicro=300")
+	})
+	t.Run("manual", func(t *testing.T) {
+		testStopDuringDownload(t, "/api/static")
+	})
+}
+
+func testStopDuringDownload(t *testing.T, stopURL string) {
+	t.Helper()
 	const raw = `{"version":"3","tracks":{},"extra":true}`
-	handler, storage, player := slaveCommandHandler(t, old)
+	handler, controller := slaveCommandHandler(t, slaveConfig())
+	var downloads atomic.Int32
 	started := make(chan struct{})
 	release := make(chan struct{})
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(started)
-		<-release
-		w.Write([]byte(raw))
+		if downloads.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		w.Write((&Playback{}).encodeTracks(nil))
 	}))
 	defer master.Close()
 	// Release even if an assertion fails before the download completes.
@@ -211,9 +241,8 @@ func TestSlaveNewerStopSupersedesDownloadingPlay(t *testing.T) {
 			close(release)
 		}
 	}()
-	port := master.Listener.Addr().(*net.TCPAddr).Port
-	request := httptest.NewRequest(http.MethodGet, slavePlayURL(raw, 200, port), nil)
-	request.RemoteAddr = "127.0.0.1:50123"
+	port := commandTestSlave(master).Port
+	request := slaveRequest(slavePlayURL(raw, 200, port))
 	playResponse := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
@@ -226,7 +255,7 @@ func TestSlaveNewerStopSupersedesDownloadingPlay(t *testing.T) {
 		t.Fatal("download did not start")
 	}
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/static?value=0&commandTimeMicro=300", nil))
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, stopURL, nil))
 	require.Equal(t, http.StatusNoContent, response.Code)
 	close(release)
 	select {
@@ -235,16 +264,20 @@ func TestSlaveNewerStopSupersedesDownloadingPlay(t *testing.T) {
 		t.Fatal("play request did not finish")
 	}
 	require.Equal(t, http.StatusNoContent, playResponse.Code)
-	require.Len(t, player.commandChannel, 1)
-	require.Equal(t, commandStatic(false), <-player.commandChannel)
-	stored, err := afero.ReadFile(storage.fs, filepath.Join(ShowsDir, "show", DataFileName))
-	require.NoError(t, err)
-	require.Equal(t, old, string(stored), "superseded download must not overwrite show data")
+	require.Len(t, controller.commandChannel, 1)
+	require.Equal(t, commandStatic(false), <-controller.commandChannel)
+	replay := httptest.NewRecorder()
+	handler.ServeHTTP(replay, slaveRequest(slavePlayURL(raw, 400, port)))
+	require.Equal(t, http.StatusNoContent, replay.Code)
+	require.EqualValues(t, 2, downloads.Load(), "a superseded download must not populate the cache")
+	require.Len(t, controller.commandChannel, 1)
+	require.Equal(t, timingCommand("show", time.UnixMicro(400)), <-controller.commandChannel)
 }
 
 func TestSlaveLostAcknowledgementDoesNotRestartPlayback(t *testing.T) {
 	const raw = `{"version":"3","tracks":{}}`
-	handler, _, player := slaveCommandHandler(t, raw)
+	handler, controller := slaveCommandHandler(t, slaveConfig())
+	port := timingMaster(t, "show")
 	var calls atomic.Int32
 	slave := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response := httptest.NewRecorder()
@@ -261,119 +294,59 @@ func TestSlaveLostAcknowledgementDoesNotRestartPlayback(t *testing.T) {
 		w.WriteHeader(response.Code)
 	}))
 	defer slave.Close()
-	requestURL, err := url.Parse(slavePlayURL(raw, 200, 1225))
+	requestURL, err := url.Parse(slavePlayURL(raw, 200, port))
 	require.NoError(t, err)
 	require.NoError(t, sendSlaveCommand(t.Context(), commandTestSlave(slave), requestURL.Path, requestURL.RawQuery))
 	require.EqualValues(t, 2, calls.Load())
-	require.Len(t, player.commandChannel, 1)
+	require.Len(t, controller.commandChannel, 1)
 }
 
-func TestPlaySlaveDownload(t *testing.T) {
-	const name = "A & B + snow#one"
-	const raw = "{\r\n  \"version\": \"3\", \"tracks\": {}, \"editorExtra\": true\r\n}\n"
-	const old = `{"version":"3","tracks":{}}`
-	startedAt := time.UnixMicro(123456789)
-	for _, tc := range []struct {
-		name          string
-		local         string
-		payload       string
-		status        int
-		wrongHash     bool
-		truncated     bool
-		readOnly      bool
-		cancelled     bool
-		wantPlay      bool
-		wantDownloads int32
-	}{
-		{name: "missing show", wantPlay: true, wantDownloads: 1},
-		{name: "stale show", local: old, wantPlay: true, wantDownloads: 1},
-		{name: "matching show skips download", local: raw, wantPlay: true},
-		{name: "wrong hash", local: old, wrongHash: true, wantDownloads: 1},
-		{name: "invalid JSON", local: old, payload: "{", wantDownloads: 1},
-		{name: "invalid format", local: old, payload: `{"version":"1","tracks":[]}`, wantDownloads: 1},
-		{name: "version 2 rejected", local: old, payload: `{"version":"2","tracks":[]}`, wantDownloads: 1},
-		{name: "master HTTP error", local: old, status: http.StatusNotFound, wantDownloads: 1},
-		{name: "incomplete download", local: old, truncated: true, wantDownloads: 1},
-		{name: "save failure", local: old, readOnly: true, wantDownloads: 1},
-		{name: "cancelled request", cancelled: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			payload := tc.payload
-			if payload == "" {
-				payload = raw
-			}
-			digest := sha256.Sum256([]byte(payload))
-			hash := hex.EncodeToString(digest[:])
-			if tc.wrongHash {
-				hash = strings.Repeat("0", 64)
-			}
+func TestSlaveDownloadFailures(t *testing.T) {
+	for _, tc := range []string{"http error", "invalid data", "truncated", "cancelled", "redirect"} {
+		t.Run(tc, func(t *testing.T) {
+			handler, controller := slaveCommandHandler(t, slaveConfig())
 			var downloads atomic.Int32
 			master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				downloads.Add(1)
-				if r.Method != http.MethodGet || r.URL.Path != "/api/shows/"+name+"/data" || r.URL.Query().Get("raw") != "true" {
-					t.Errorf("unexpected download request: %s %s", r.Method, r.URL)
-					http.Error(w, "unexpected download request", http.StatusBadRequest)
-					return
+				if downloads.Add(1) == 1 {
+					switch tc {
+					case "http error":
+						w.WriteHeader(http.StatusNotFound)
+						return
+					case "invalid data":
+						w.Write([]byte("not a sequence"))
+						return
+					case "truncated":
+						w.Header().Set("Content-Length", "22")
+					case "redirect":
+						http.Redirect(w, r, "/other", http.StatusFound)
+						return
+					}
 				}
-				if tc.status != 0 {
-					w.WriteHeader(tc.status)
-					return
-				}
-				if tc.truncated {
-					w.Header().Set("Content-Length", strconv.Itoa(len(payload)+10))
-				}
-				_, _ = w.Write([]byte(payload))
+				w.Write((&Playback{}).encodeTracks(nil))
 			}))
 			defer master.Close()
-			address := master.Listener.Addr().(*net.TCPAddr)
-			config := &Config{getEnv: func(string) string { return "" }}
-			config.toml.Store(&ConfigTOML{Role: RoleSlave})
-			fs := afero.NewMemMapFs()
-			path := filepath.Join(ShowsDir, name, DataFileName)
-			if tc.local != "" {
-				require.NoError(t, fs.MkdirAll(filepath.Dir(path), 0755))
-				require.NoError(t, afero.WriteFile(fs, path, []byte(tc.local), 0644))
-			}
-			storage := &Storage{fs: fs}
-			if tc.readOnly {
-				storage.fs = afero.NewReadOnlyFs(fs)
-			}
-			player := &Player{commandChannel: make(chan PlayerMessage, 1)}
-			handler, err := NewServerHandler(config, BuildInfo{}, player, storage, &SlaveRegistry{})
-			require.NoError(t, err)
-			query := url.Values{
-				"name": {name}, "sha256": {hash}, "masterPort": {strconv.Itoa(address.Port)},
-				"slaveStartTimeMicro": {MarshalStartTime(startedAt)},
-			}
-			request := httptest.NewRequest(http.MethodGet, "/api/playSlave?"+query.Encode(), nil)
-			// The callback must use the advertised listener port, not this source port.
-			request.RemoteAddr = net.JoinHostPort(address.IP.String(), "50123")
-			request.Header.Set("X-Forwarded-For", "192.0.2.99")
-			if tc.cancelled {
+			port := commandTestSlave(master).Port
+			path := slavePlayURL("revision", 200, port)
+			request := slaveRequest(path)
+			if tc == "cancelled" {
 				ctx, cancel := context.WithCancel(request.Context())
 				cancel()
 				request = request.WithContext(ctx)
 			}
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
-			require.Equal(t, tc.wantDownloads, downloads.Load())
-			stored, readErr := afero.ReadFile(fs, path)
-			if tc.wantPlay {
-				require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
-				require.NoError(t, readErr)
-				require.Equal(t, payload, string(stored), "saved bytes must match the master exactly")
-				require.Len(t, player.commandChannel, 1)
-				require.Equal(t, commandPlay{id: name, startedAt: startedAt}, <-player.commandChannel)
+			require.Equal(t, http.StatusInternalServerError, response.Code)
+			require.Empty(t, controller.commandChannel)
+			if tc == "cancelled" {
+				require.Zero(t, downloads.Load())
 			} else {
-				require.GreaterOrEqual(t, response.Code, 400, response.Body.String())
-				require.Empty(t, player.commandChannel, "failed synchronization must not start playback")
-				if tc.local != "" {
-					require.NoError(t, readErr)
-					require.Equal(t, tc.local, string(stored))
-				} else {
-					require.ErrorIs(t, readErr, afero.ErrFileNotFound)
-				}
+				require.EqualValues(t, 1, downloads.Load())
 			}
+
+			retry := httptest.NewRecorder()
+			handler.ServeHTTP(retry, slaveRequest(path))
+			require.Equal(t, http.StatusNoContent, retry.Code)
+			require.Len(t, controller.commandChannel, 1)
 		})
 	}
 }

@@ -1,0 +1,37 @@
+[package]
+name = "gomas-esp32"
+version = "0.4.3"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[[bin]]
+name = "gomas-esp32"
+required-features = ["firmware"]
+
+[features]
+firmware = ["dep:embuild", "dep:esp-idf-svc"]
+
+[dependencies]
+anyhow = "1"
+hex = { version = "0.4", features = ["serde"] }
+httparse = "1"
+log = "0.4"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+esp-idf-svc = { version = "0.54.2", optional = true }
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[build-dependencies]
+embuild = { version = "0.33.7", features = ["espidf"], optional = true }
+
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/mdns", version = "^1.8" }
+
+[profile.release]
+opt-level = "s"
+debug = 1

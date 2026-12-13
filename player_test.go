@@ -3,7 +3,6 @@ package main_test
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	gomas "gregoryjjb/gomas"
@@ -44,15 +43,15 @@ tracks = ["Roof 1", "Roof 2"]`,
 			ctx, cancel := context.WithCancel(context.Background())
 			storage := gomas.NewStorage(fs, config)
 
-			player := gomas.NewPlayer(ctx, config, storage, mockAudioPlayer{}, mockGPIO{}, &gomas.SlaveRegistry{})
+			controller := gomas.NewController(ctx, config, storage, mockAudioPlayer{}, mockGPIO{}, &gomas.SlaveRegistry{})
 
-			assert.Equal(t, "idle", player.State())
+			assert.Equal(t, "idle", controller.State())
 
 			cancel()
 
 			synctest.Wait()
 
-			assert.Equal(t, "dead", player.State())
+			assert.Equal(t, "dead", controller.State())
 		})
 
 	})
@@ -65,19 +64,19 @@ tracks = ["Roof 1", "Roof 2"]`,
 
 			gpio := &collectGPIO{}
 
-			player := gomas.NewPlayer(t.Context(), config, storage, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
+			controller := gomas.NewController(t.Context(), config, storage, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
 
-			player.Play("my show")
+			controller.Play("my show")
 
 			time.Sleep(time.Millisecond * 100)
 
-			assert.Equal(t, "playing", player.State())
+			assert.Equal(t, "playing", controller.State())
 
 			time.Sleep(2200 * time.Millisecond)
-			assert.Equal(t, "playing", player.State())
+			assert.Equal(t, "playing", controller.State())
 
 			time.Sleep(time.Second)
-			assert.Equal(t, "idle", player.State())
+			assert.Equal(t, "idle", controller.State())
 
 			frames, allStates := gpio.takeUpdates()
 			assert.Equal(t, []map[string]bool{
@@ -101,14 +100,14 @@ tracks = ["Roof 1", "Roof 2"]
 bias = "0s"
 rest_period = "1s"`)
 		gpio := &collectGPIO{}
-		player := gomas.NewPlayer(t.Context(), config, fakeStorage{"show": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
-		player.PlayAll()
+		controller := gomas.NewController(t.Context(), config, fakeStorage{"show": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
+		controller.PlayAll()
 		synctest.Wait()
-		require.Equal(t, "playing", player.State())
+		require.Equal(t, "playing", controller.State())
 		for cycle := 0; cycle < 3; cycle++ {
 			time.Sleep(3100 * time.Millisecond)
 			synctest.Wait()
-			require.Equal(t, "resting", player.State())
+			require.Equal(t, "resting", controller.State())
 			frames, _ := gpio.takeUpdates()
 			require.Equal(t, []map[string]bool{
 				{"Roof 1": true},
@@ -117,13 +116,13 @@ rest_period = "1s"`)
 			}, frames)
 			time.Sleep(time.Second)
 			synctest.Wait()
-			require.Equal(t, "playing", player.State())
+			require.Equal(t, "playing", controller.State())
 		}
-		player.Static(false)
+		controller.Static(false)
 		synctest.Wait()
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
-		require.Equal(t, "idle", player.State())
+		require.Equal(t, "idle", controller.State())
 	})
 }
 
@@ -131,12 +130,12 @@ func TestPlayAllNextWithSingleShow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := newTestConfig(t, gomas.Flags{}, nil, `data_dir = "/data"`)
 		gpio := &collectGPIO{}
-		player := gomas.NewPlayer(t.Context(), config, fakeStorage{"show": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
-		player.PlayAll()
+		controller := gomas.NewController(t.Context(), config, fakeStorage{"show": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
+		controller.PlayAll()
 		synctest.Wait()
-		player.Next()
+		controller.Next()
 		synctest.Wait()
-		require.Equal(t, "playing", player.State())
+		require.Equal(t, "playing", controller.State())
 		_, states := gpio.takeUpdates()
 		require.Equal(t, []bool{false, false}, states)
 	})
@@ -151,17 +150,16 @@ func (f fakeStorage) ReadShowData(name string) (gomas.ShowData, error) {
 	return p, nil
 }
 
-func (f fakeStorage) ShowHash(name string) (string, error) {
+func (f fakeStorage) ReadPlayback(name string) (*gomas.Playback, error) {
 	show, err := f.ReadShowData(name)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	raw, err := json.Marshal(show)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	hash := sha256.Sum256(raw)
-	return hex.EncodeToString(hash[:]), nil
+	return &gomas.Playback{Name: name, SHA256: sha256.Sum256(raw), ShowData: show}, nil
 }
 
 func (f fakeStorage) ReadAudio(name string) (afero.File, error) {
@@ -205,8 +203,8 @@ func TestPlayerReadsTracksFromConfig(t *testing.T) {
 pinout = [17]
 tracks = ["Roof 1"]`)
 		gpio := &collectGPIO{}
-		player := gomas.NewPlayer(t.Context(), config, fakeStorage{"test": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
-		// Reassign the same physical pin before loading the show. The player
+		controller := gomas.NewController(t.Context(), config, fakeStorage{"test": fixtureShow(t)}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
+		// Reassign the same physical pin before loading the show. The controller
 		// should resolve the current config, not names saved in its constructor.
 		err := config.WriteToml(`data_dir = "/data"
 pinout = [17]
@@ -214,7 +212,7 @@ tracks = ["Roof 2"]`)
 		if !assert.NoError(t, err) {
 			return
 		}
-		player.Play("test")
+		controller.Play("test")
 		time.Sleep(610 * time.Millisecond)
 		frames, allStates := gpio.takeUpdates()
 		assert.Equal(t, []map[string]bool{{"Roof 2": true}}, frames)
@@ -336,15 +334,16 @@ func TestPlayerCatchUp(t *testing.T) {
 				require.NoError(t, show.Validate())
 
 				gpio := &collectGPIO{}
-				player := gomas.NewPlayer(t.Context(), config, fakeStorage{"test": show}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
+				controller := gomas.NewController(t.Context(), config, fakeStorage{"test": show}, mockAudioPlayer{}, gpio, &gomas.SlaveRegistry{})
 				synctest.Wait() // ensure the ticker is initialized before sending the command
 				if tc.startedAgo > 0 {
-					player.PlaySlave("test", time.Now().Add(-tc.startedAgo))
+					sequence := (&gomas.Playback{ShowData: show}).LightSequence(config.Tracks())
+					controller.PlaySlave("test", sequence, time.Now().Add(-tc.startedAgo))
 				} else {
-					player.Play("test")
+					controller.Play("test")
 				}
 				synctest.Wait()
-				require.Equal(t, "playing", player.State())
+				require.Equal(t, "playing", controller.State())
 				frames, allStates := gpio.takeUpdates()
 				require.Equal(t, []bool{false}, allStates)
 				require.Empty(t, frames)
@@ -352,7 +351,7 @@ func TestPlayerCatchUp(t *testing.T) {
 				for i, step := range tc.steps {
 					time.Sleep(step.advance)
 					synctest.Wait() // synchronize before inspecting the GPIO mock
-					require.Equal(t, step.state, player.State(), "step %d", i)
+					require.Equal(t, step.state, controller.State(), "step %d", i)
 					frames, allStates = gpio.takeUpdates()
 					if step.frame == nil {
 						require.Empty(t, frames, "step %d", i)

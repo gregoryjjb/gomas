@@ -1,0 +1,27 @@
+# Cargo and ESP-IDF build output
+/target/
+/build/
+/.embuild/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/export-esp.*
+
+# The repository's bin/ rule also matches Cargo's source directory.
+!/src/bin/
+
+# Local credentials and signing keys
+wifi.txt
+wifi.txt.*
+wifi.txt~
+!wifi.txt.example
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Firmware contains the Wi-Fi credentials, even after signing.
+gomas-esp32
+*.elf
+*.bin

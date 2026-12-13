@@ -9,7 +9,7 @@ import (
 	"nhooyr.io/websocket"
 )
 
-func createWebsocketHandler(player *Player) http.HandlerFunc {
+func createWebsocketHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
