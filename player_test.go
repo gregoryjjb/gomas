@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
-	"errors"
 	gomas "gregoryjjb/gomas"
 	"maps"
 	"slices"
@@ -145,7 +144,7 @@ func TestPlayAllNextWithSingleShow(t *testing.T) {
 func (f fakeStorage) ReadShowData(name string) (gomas.ShowData, error) {
 	p, ok := f[name]
 	if !ok {
-		return gomas.ShowData{}, errors.New("project not found")
+		return gomas.ShowData{}, gomas.ErrNotExist
 	}
 
 	return p, nil

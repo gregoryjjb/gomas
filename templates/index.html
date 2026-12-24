@@ -109,34 +109,49 @@
           </div>
         </div>
 
-        <!-- Shows -->
-        <ul class="flex flex-col gap-4 pl-3">
-          {{range .Shows}}
-          <li class="flex flex-row justify-between">
-            <button
-              class="flex items-center group text-lg"
-              onclick="playShow('{{.}}')"
-              data-show="{{.}}"
-              data-playing="false"
-            >
-              <svg
-                class="mr-2 shrink-0 transition-colors group-hover:text-emerald-300"
-                xmlns="http://www.w3.org/2000/svg"
-                height="1em"
-                viewBox="0 0 512 512"
+        {{if .Playlists}}
+        <section>
+          <h2 class="text-xl font-semibold mb-3">Playlists</h2>
+          <ul class="flex flex-col gap-4 pl-3">
+            {{range $name, $_ := .Playlists}}
+            <li>
+              <button
+                class="flex items-center group text-lg"
+                aria-label="Play playlist {{$name}}"
+                data-playlist="{{$name}}"
+                onclick="playAll(this.dataset.playlist)"
               >
-                <path
-                  d="M464 256A208 208 0 1 0 48 256a208 208 0 1 0 416 0zM0 256a256 256 0 1 1 512 0A256 256 0 1 1 0 256zM188.3 147.1c7.6-4.2 16.8-4.1 24.3 .5l144 88c7.1 4.4 11.5 12.1 11.5 20.5s-4.4 16.1-11.5 20.5l-144 88c-7.4 4.5-16.7 4.7-24.3 .5s-12.3-12.2-12.3-20.9V168c0-8.7 4.7-16.7 12.3-20.9z"
-                />
-              </svg>
-              <p class="break-all text-left flex-1">{{.}}</p>
-            </button>
-            <a target="_blank" rel="noopener noreferrer" data-edit-show="{{.}}"
-              >Edit</a
-            >
-          </li>
-          {{end}}
-        </ul>
+                {{template "play-label" $name}}
+              </button>
+            </li>
+            {{end}}
+          </ul>
+        </section>
+        {{end}}
+
+        <!-- Shows -->
+        {{if .Shows}}
+        <section>
+          <h2 class="text-xl font-semibold mb-3">Songs</h2>
+          <ul class="flex flex-col gap-4 pl-3">
+            {{range .Shows}}
+            <li class="flex flex-row justify-between">
+              <button
+                class="flex items-center group text-lg"
+                onclick="playShow('{{.}}')"
+                data-show="{{.}}"
+                data-playing="false"
+              >
+                {{template "play-label" .}}
+              </button>
+              <a target="_blank" rel="noopener noreferrer" data-edit-show="{{.}}"
+                >Edit</a
+              >
+            </li>
+            {{end}}
+          </ul>
+        </section>
+        {{end}}
 
         <!-- Slaves -->
         {{if eq .Role "master"}}
@@ -232,8 +247,10 @@
         fetch(`/api/play/${id}`);
       };
 
-      const playAll = () => {
-        fetch(`/api/playall`);
+      const playAll = (playlist) => {
+        const url = new URL("/api/playall", location.origin);
+        if (playlist !== undefined) url.searchParams.set("playlist", playlist);
+        fetch(url);
       };
 
       const next = () => {
@@ -280,3 +297,18 @@
     </script>
   </body>
 </html>
+
+{{define "play-label"}}
+<svg
+  class="mr-2 shrink-0 transition-colors group-hover:text-emerald-300"
+  xmlns="http://www.w3.org/2000/svg"
+  height="1em"
+  viewBox="0 0 512 512"
+  aria-hidden="true"
+>
+  <path
+    d="M464 256A208 208 0 1 0 48 256a208 208 0 1 0 416 0zM0 256a256 256 0 1 1 512 0A256 256 0 1 1 0 256zM188.3 147.1c7.6-4.2 16.8-4.1 24.3 .5l144 88c7.1 4.4 11.5 12.1 11.5 20.5s-4.4 16.1-11.5 20.5l-144 88c-7.4 4.5-16.7 4.7-24.3 .5s-12.3-12.2-12.3-20.9V168c0-8.7 4.7-16.7 12.3-20.9z"
+  />
+</svg>
+<span class="break-all text-left flex-1">{{.}}</span>
+{{end}}

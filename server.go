@@ -175,7 +175,11 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 			Slaves      map[string]Slave
 			Assignments SlaveAssignments
 			Shows       []string
-		}{Hostname: hostname, EditorURL: editorURL.String(), Role: config.Role(), Shows: shows}
+			Playlists   map[string][]string
+		}{
+			Hostname: hostname, EditorURL: editorURL.String(), Role: config.Role(),
+			Shows: shows, Playlists: config.Playlists(),
+		}
 		if pagedata.Role == RoleMaster {
 			pagedata.Slaves = registry.Snapshot()
 			pagedata.Assignments = config.Assignments()
@@ -397,9 +401,21 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 	get("/api/playSlave", commands.play)
 	get("/api/static", commands.static)
 
-	// Play all shows
+	// Play all shows or a named playlist.
 	get("/api/playall", func(w http.ResponseWriter, r *http.Request) error {
-		controller.PlayAll()
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return validationErr(err)
+		}
+		if query.Has("playlist") {
+			name := query.Get("playlist")
+			if _, ok := config.Playlists()[name]; !ok {
+				return fmt.Errorf("playlist %q %w", name, ErrNotExist)
+			}
+			controller.PlayPlaylist(name)
+		} else {
+			controller.PlayAll()
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})

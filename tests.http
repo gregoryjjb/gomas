@@ -18,6 +18,10 @@ GET http://localhost:1225/api/playall
 
 ###
 
+GET http://localhost:1225/api/playall?playlist=Christmas
+
+###
+
 GET http://localhost:1225/api/static
 
 ###

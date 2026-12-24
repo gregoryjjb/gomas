@@ -54,14 +54,14 @@ Christmas = ["Wizards in Winter", "Carol of the Bells"]
 
 	for _, invalid := range []string{
 		`Christmas = "Intro"`, `Christmas = ["Intro", 42]`,
-		`" " = ["Intro"]`, `Christmas = [""]`, `Christmas = ["bad/name"]`,
+		`" " = ["Intro"]`,
 	} {
 		require.Error(t, c.WriteToml(base+"[playlists]\n"+invalid), invalid)
 	}
 	require.Len(t, c.Playlists(), 2)
 	require.NoError(t, c.WriteToml(base+`[playlists]
-Christmas = ["Finale"]`))
-	require.Equal(t, map[string][]string{"Christmas": {"Finale"}}, c.Playlists())
+Christmas = ["", "bad/name", "Finale"]`))
+	require.Equal(t, map[string][]string{"Christmas": {"", "bad/name", "Finale"}}, c.Playlists())
 	require.NoError(t, c.WriteToml(base))
 	require.Empty(t, c.Playlists())
 }

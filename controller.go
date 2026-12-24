@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -15,13 +14,22 @@ import (
 
 type simpleCommand string
 
-const (
-	CommandPlayAll simpleCommand = "playall"
-	CommandNext    simpleCommand = "next"
-)
+const CommandNext simpleCommand = "next"
 
 func (pc simpleCommand) String() string {
 	return string(pc)
+}
+
+type commandPlaylist string
+
+// The empty name is reserved for the live list of all shows.
+const CommandPlayAll commandPlaylist = ""
+
+func (name commandPlaylist) String() string {
+	if name == CommandPlayAll {
+		return "playall"
+	}
+	return fmt.Sprintf("playlist %q", string(name))
 }
 
 type commandPlay struct {
@@ -74,7 +82,7 @@ type Controller struct {
 	audio          AudioPlayer
 	slaves         *SlaveRegistry
 	player         Player
-	queue          CircularList[string]
+	playlist       *playlistPlayback
 	restStarted    time.Time
 	playingAudio   bool
 
@@ -113,9 +121,10 @@ func (c *Controller) PlaySlave(id string, sequence *LightSequence, start time.Ti
 	c.send(commandPlay{id: id, sequence: sequence, startedAt: start})
 }
 
-func (c *Controller) PlayAll()       { c.send(CommandPlayAll) }
-func (c *Controller) Next()          { c.send(CommandNext) }
-func (c *Controller) Static(on bool) { c.send(commandStatic(on)) }
+func (c *Controller) PlayPlaylist(name string) { c.send(commandPlaylist(name)) }
+func (c *Controller) PlayAll()                 { c.send(CommandPlayAll) }
+func (c *Controller) Next()                    { c.send(CommandNext) }
+func (c *Controller) Static(on bool)           { c.send(commandStatic(on)) }
 
 func (c *Controller) State() string {
 	c.mu.RLock()
@@ -173,7 +182,7 @@ func (c *Controller) handle(command fmt.Stringer) error {
 	switch cmd := command.(type) {
 	case commandPlay:
 		c.stop()
-		c.queue.Clear()
+		c.playlist = nil
 		if cmd.sequence == nil {
 			return c.playLocal(cmd.id)
 		}
@@ -186,21 +195,11 @@ func (c *Controller) handle(command fmt.Stringer) error {
 		if c.config.Role() == RoleMaster {
 			c.slaves.Static(c.ctx, bool(cmd))
 		}
+	case commandPlaylist:
+		c.playlist = &playlistPlayback{name: cmd}
+		return c.next()
 	case simpleCommand:
-		switch cmd {
-		case CommandPlayAll:
-			c.stop()
-			c.queue.Clear()
-			shows, err := c.storage.ListShows()
-			if err != nil {
-				return fmt.Errorf("cannot play all: %w", err)
-			}
-			if len(shows) == 0 {
-				return errors.New("cannot play all: no playable shows found")
-			}
-			c.queue.Replace(shows)
-			return c.playLocal(c.queue.Current())
-		case CommandNext:
+		if cmd == CommandNext {
 			return c.next()
 		}
 	}
@@ -247,7 +246,7 @@ func (c *Controller) stop() {
 
 func (c *Controller) idle(on bool) {
 	c.stop()
-	c.queue.Clear()
+	c.playlist = nil
 	c.player.Static(on)
 }
 
@@ -256,16 +255,6 @@ func (c *Controller) finish() {
 	if c.config.Role() == RoleMaster {
 		c.slaves.stop(c.ctx, true, false)
 	}
-}
-
-func (c *Controller) next() error {
-	if c.queue.Length() == 0 {
-		c.finish()
-		return nil
-	}
-	c.stop()
-	c.queue.Advance()
-	return c.playLocal(c.queue.Current())
 }
 
 func (c *Controller) tick() {
@@ -277,7 +266,7 @@ func (c *Controller) tick() {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.queue.Length() == 0 {
+		if c.playlist == nil {
 			c.finish()
 			return
 		}
