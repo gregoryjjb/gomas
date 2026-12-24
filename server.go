@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -173,16 +174,18 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 		}
 
 		pagedata := struct {
-			Hostname  string
-			EditorURL string
-			Role      Role
-			Slaves    map[string]Slave
-			Shows     []string
-			Playlists []Playlist
-			Exist     map[string]bool
+			Hostname    string
+			EditorURL   string
+			Role        Role
+			Slaves      map[string]Slave
+			Assignments SlaveAssignments
+			Shows       []string
+			Playlists   []Playlist
+			Exist       map[string]bool
 		}{Hostname: hostname, EditorURL: editorURL.String(), Role: config.Role(), Shows: shows, Playlists: playlists, Exist: make(map[string]bool)}
 		if pagedata.Role == RoleMaster {
 			pagedata.Slaves = registry.Snapshot()
+			pagedata.Assignments = config.Assignments()
 		}
 
 		for _, show := range shows {
@@ -276,7 +279,13 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 			return validationErr(errors.New("audio_file must be an .mp3"))
 		}
 
-		data := NewShowData(config.Tracks())
+		tracks := slices.Clone(config.Tracks())
+		if config.Role() == RoleMaster {
+			for _, assigned := range config.Assignments() {
+				tracks = append(tracks, assigned...)
+			}
+		}
+		data := NewShowData(tracks)
 
 		if err := storage.CreateShow(name, data, audioFile); err != nil {
 			return err
@@ -442,10 +451,16 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 			return err
 		}
 
+		previous := config.Pinout()
 		if err := config.WriteToml(string(body)); err != nil {
 			return fmt.Errorf("write config: %w", err)
 		}
 
+		// Track assignments are applied on the next play. A layout edit
+		// alone must not reset the pins in the middle of a show.
+		if slices.Equal(previous, config.Pinout()) {
+			return nil
+		}
 		if err := gpio.Init(config.Pinout(), config.Tracks()); err != nil {
 			return fmt.Errorf("re-init gpio: %w", err)
 		}

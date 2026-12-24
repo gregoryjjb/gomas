@@ -164,7 +164,7 @@ func (c *Controller) dispatch(command fmt.Stringer) {
 	defer c.mu.Unlock()
 	if err := c.handle(command); err != nil {
 		// The previous audio has stopped. End its sequence on every device.
-		c.idle(true)
+		c.finish()
 		log.Err(err).Stringer("command", command).Msg("Error handling command")
 	}
 }
@@ -177,10 +177,15 @@ func (c *Controller) handle(command fmt.Stringer) error {
 		if cmd.sequence == nil {
 			return c.playLocal(cmd.id)
 		}
-		c.player.Play(cmd.sequence, cmd.startedAt)
+		if err := c.player.Play(cmd.sequence, cmd.startedAt); err != nil {
+			return err
+		}
 		c.state = StatePlaying
 	case commandStatic:
 		c.idle(bool(cmd))
+		if c.config.Role() == RoleMaster {
+			c.slaves.Static(c.ctx, bool(cmd))
+		}
 	case simpleCommand:
 		switch cmd {
 		case CommandPlayAll:
@@ -208,7 +213,7 @@ func (c *Controller) playLocal(id string) error {
 		return err
 	}
 	sequence := show.LightSequence(c.config.Tracks())
-	if len(sequence.Tracks) == 0 {
+	if len(sequence.Outputs) > 0 && len(sequence.Tracks) == 0 {
 		log.Warn().Str("show_id", id).Msg("No lighting tracks matched the configured tracks")
 	}
 	audio, err := c.storage.ReadAudio(id)
@@ -220,11 +225,13 @@ func (c *Controller) playLocal(id string) error {
 		return err
 	}
 	c.playingAudio = true
-	c.player.Play(sequence, start)
+	if err := c.player.Play(sequence, start); err != nil {
+		return err
+	}
 	c.state = StatePlaying
 	if c.config.Role() == RoleMaster {
 		c.active = show
-		c.slaves.Play(c.ctx, id, hex.EncodeToString(show.SHA256[:]), start)
+		c.slaves.Play(c.ctx, id, hex.EncodeToString(show.SHA256[:]), start, c.config.Assignments())
 	}
 	return nil
 }
@@ -242,14 +249,18 @@ func (c *Controller) idle(on bool) {
 	c.stop()
 	c.queue.Clear()
 	c.player.Static(on)
+}
+
+func (c *Controller) finish() {
+	c.idle(true)
 	if c.config.Role() == RoleMaster {
-		c.slaves.Static(c.ctx, on)
+		c.slaves.stop(c.ctx, true, false)
 	}
 }
 
 func (c *Controller) next() error {
 	if c.queue.Length() == 0 {
-		c.idle(true)
+		c.finish()
 		return nil
 	}
 	c.stop()
@@ -267,7 +278,7 @@ func (c *Controller) tick() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.queue.Length() == 0 {
-			c.idle(true)
+			c.finish()
 			return
 		}
 		c.stop()

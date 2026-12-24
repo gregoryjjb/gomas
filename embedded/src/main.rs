@@ -43,12 +43,14 @@ const SLOTS: [&str; 2] = ["config0", "config1"];
 fn load_config(store: &EspDefaultNvs, slot: u8, default_name: &str) -> Result<Config> {
     let mut buffer = vec![0; MAX_CONFIG_BYTES];
     if let Some(bytes) = store.get_blob(SLOTS[slot as usize], &mut buffer)? {
-        match Config::from_json(bytes) {
+        match Config::from_storage(bytes) {
             Ok(config) => return Ok(config),
             Err(e) => warn!("Invalid saved config, using defaults: {e}"),
         }
     }
-    Ok(Config::defaults(default_name.to_owned()))
+    Ok(Config {
+        hostname: default_name.to_owned(),
+    })
 }
 
 fn rename(mdns: &mut EspMdns, hostname: &str) -> Result<(), esp_idf_svc::sys::EspError> {

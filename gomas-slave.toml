@@ -1,2 +1,5 @@
 role = "slave"
 data_dir = "data"
+
+# Local BCM pins in output order. The master supplies the track names.
+pinout = [2, 3, 4, 17, 27, 22, 10, 9]

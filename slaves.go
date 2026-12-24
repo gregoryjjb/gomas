@@ -44,6 +44,7 @@ type SlaveRegistry struct {
 	slaves        map[string]Slave
 	masterPort    int
 	commandCancel context.CancelFunc
+	playing       SlaveAssignments
 }
 
 // Snapshot returns a copy of the currently discovered slaves.
@@ -58,8 +59,21 @@ func (s *SlaveRegistry) Snapshot() map[string]Slave {
 	return snapshot
 }
 
-// Play tells every discovered slave to join the show at the master's start time.
-func (s *SlaveRegistry) Play(ctx context.Context, id, hash string, startTime time.Time) {
+// A command supersedes retries of the previous one. Keep its assignment
+// snapshot so we can stop a device removed from the next show.
+func (s *SlaveRegistry) beginCommand(ctx context.Context, next SlaveAssignments) (context.Context, SlaveAssignments) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.commandCancel != nil {
+		s.commandCancel()
+	}
+	ctx, s.commandCancel = context.WithCancel(ctx)
+	previous := s.playing
+	s.playing = next
+	return ctx, previous
+}
+
+func (s *SlaveRegistry) Play(ctx context.Context, id, hash string, startTime time.Time, assignments SlaveAssignments) {
 	s.mu.RLock()
 	masterPort := s.masterPort
 	s.mu.RUnlock()
@@ -67,42 +81,56 @@ func (s *SlaveRegistry) Play(ctx context.Context, id, hash string, startTime tim
 		log.Error().Msg("Cannot notify slaves before the master's HTTP listener is ready")
 		return
 	}
-	s.send(ctx, "/api/playSlave", url.Values{
-		"name":                {id},
-		"sha256":              {hash},
-		"masterPort":          {strconv.Itoa(masterPort)},
-		"slaveStartTimeMicro": {MarshalStartTime(startTime)},
-	})
+	ctx, previous := s.beginCommand(ctx, assignments)
+	for service, slave := range s.Snapshot() {
+		tracks := assignments.For(slave.Hostname)
+		if len(tracks) == 0 {
+			if len(previous.For(slave.Hostname)) > 0 {
+				notifySlave(ctx, service, slave, "/api/static", staticQuery(false, startTime))
+			}
+			continue
+		}
+		notifySlave(ctx, service, slave, "/api/playSlave", url.Values{
+			"name":                {id},
+			"sha256":              {hash},
+			"masterPort":          {strconv.Itoa(masterPort)},
+			"slaveStartTimeMicro": {MarshalStartTime(startTime)},
+			"track":               tracks,
+		})
+	}
 }
 
-// Static tells every discovered slave to stop playback and set its outputs.
-func (s *SlaveRegistry) Static(ctx context.Context, state bool) {
+func staticQuery(state bool, when time.Time) url.Values {
 	value := "0"
 	if state {
 		value = "1"
 	}
-	s.send(ctx, "/api/static", url.Values{
-		"value": {value}, "commandTimeMicro": {MarshalStartTime(time.Now())},
-	})
+	return url.Values{"value": {value}, "commandTimeMicro": {MarshalStartTime(when)}}
 }
 
-func (s *SlaveRegistry) send(ctx context.Context, path string, query url.Values) {
-	s.mu.Lock()
-	if s.commandCancel != nil {
-		s.commandCancel()
-	}
-	ctx, s.commandCancel = context.WithCancel(ctx)
-	s.mu.Unlock()
+// Manual static commands still control all devices. Automatic stops only
+// affect slaves that were assigned to the show.
+func (s *SlaveRegistry) Static(ctx context.Context, state bool) {
+	s.stop(ctx, state, true)
+}
 
-	encoded := query.Encode()
+func (s *SlaveRegistry) stop(ctx context.Context, state, all bool) {
+	ctx, previous := s.beginCommand(ctx, nil)
+	query := staticQuery(state, time.Now())
 	for service, slave := range s.Snapshot() {
-		go func() {
-			if err := sendSlaveCommand(ctx, slave, path, encoded); err != nil && !errors.Is(err, context.Canceled) {
-				log.Error().Err(err).Str("service", service).Str("path", path).
-					Msg("Failed to notify slave")
-			}
-		}()
+		if all || len(previous.For(slave.Hostname)) > 0 {
+			notifySlave(ctx, service, slave, "/api/static", query)
+		}
 	}
+}
+
+func notifySlave(ctx context.Context, service string, slave Slave, path string, query url.Values) {
+	encoded := query.Encode()
+	go func() {
+		if err := sendSlaveCommand(ctx, slave, path, encoded); err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Str("service", service).Str("path", path).Msg("Failed to notify slave")
+		}
+	}()
 }
 
 // Retries preserve the timestamp so slaves can discard duplicate commands.

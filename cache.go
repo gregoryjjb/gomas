@@ -8,16 +8,15 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-type cachedShow struct {
-	hash     string
-	sequence *LightSequence
+type cacheKey struct {
+	hash    string
+	outputs string // URL-encoded track parameters, including order and repetitions.
 }
 
 // Slave commands share one timeline. Only an accepted play can replace a
@@ -29,8 +28,7 @@ type slaveCommands struct {
 	mu          sync.Mutex
 	last        time.Time
 	manualStops uint64
-	tracks      []string
-	shows       map[string]cachedShow
+	shows       map[cacheKey]*LightSequence
 }
 
 func (s *slaveCommands) play(w http.ResponseWriter, r *http.Request) error {
@@ -38,7 +36,17 @@ func (s *slaveCommands) play(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("%w: slave role required, found: %q", ErrValidation, s.config.Role())
 	}
 
-	query := r.URL.Query()
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return validationErr(err)
+	}
+	tracks := query["track"]
+	if len(tracks) == 0 || len(tracks) > len(s.config.Pinout()) {
+		return fmt.Errorf("%w: expected one track per assigned output, got %d tracks for %d pins", ErrValidation, len(tracks), len(s.config.Pinout()))
+	}
+	if err := validateTracks(tracks); err != nil {
+		return validationErr(err)
+	}
 	name := query.Get("name")
 	if err := ValidateShowName(name); err != nil {
 		return err
@@ -68,32 +76,27 @@ func (s *slaveCommands) play(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("%w: invalid master remote address: %v", ErrValidation, err)
 	}
 	master := netip.AddrPortFrom(remote.Addr(), uint16(masterPort))
-	if err := s.playAt(r.Context(), name, hash, master, startTime); err != nil {
+	if err := s.playAt(r.Context(), name, hash, tracks, master, startTime); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
-func (s *slaveCommands) playAt(ctx context.Context, name, hash string, master netip.AddrPort, start time.Time) error {
+func (s *slaveCommands) playAt(ctx context.Context, name, hash string, tracks []string, master netip.AddrPort, start time.Time) error {
+	key := cacheKey{hash: hash, outputs: url.Values{"track": tracks}.Encode()}
 	s.mu.Lock()
 	if !start.After(s.last) {
 		s.mu.Unlock()
 		return nil
 	}
-	tracks := s.config.Tracks()
-	if s.shows == nil || !slices.Equal(s.tracks, tracks) {
-		s.shows = make(map[string]cachedShow)
-		s.tracks = tracks
-	}
-	entry := s.shows[name]
+	sequence := s.shows[key]
 	manualStops := s.manualStops
 	s.mu.Unlock()
 
 	var err error
-	if entry.hash != hash {
-		entry.sequence, err = downloadSequence(ctx, master, name, distinctTracks(tracks))
-		entry.hash = hash
+	if sequence == nil {
+		sequence, err = downloadSequence(ctx, master, name, tracks)
 	}
 
 	s.mu.Lock()
@@ -107,11 +110,14 @@ func (s *slaveCommands) playAt(ctx context.Context, name, hash string, master ne
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.config.Role() != RoleSlave || !slices.Equal(tracks, s.config.Tracks()) || !slices.Equal(tracks, s.tracks) {
+	if s.config.Role() != RoleSlave || len(tracks) > len(s.config.Pinout()) {
 		return fmt.Errorf("slave configuration changed during download")
 	}
-	s.shows[name] = entry
-	s.controller.PlaySlave(name, entry.sequence, start)
+	if s.shows == nil {
+		s.shows = make(map[cacheKey]*LightSequence)
+	}
+	s.shows[key] = sequence
+	s.controller.PlaySlave(name, sequence, start)
 	s.last = start
 	return nil
 }
@@ -151,7 +157,7 @@ func downloadSequence(ctx context.Context, master netip.AddrPort, name string, t
 		Scheme:   "http",
 		Host:     master.String(),
 		Path:     "/api/shows/" + name + "/playback",
-		RawQuery: url.Values{"track": tracks}.Encode(),
+		RawQuery: url.Values{"track": distinctTracks(tracks)}.Encode(),
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {

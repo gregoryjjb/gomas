@@ -14,7 +14,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 
 use crate::{
-    Cache, Config, Firmware, MAX_CONFIG_BYTES, Player, SharedPlayer,
+    CHANNELS, Cache, CacheKey, Config, Firmware, MAX_CONFIG_BYTES, Player, SharedPlayer,
     ota::{MAX_IMAGE_BYTES, Updates, Upload},
 };
 
@@ -71,7 +71,7 @@ struct Static {
 }
 
 enum Command {
-    Play(Play),
+    Play(Play, Vec<String>),
     Static(Static),
     GetConfig,
     SetConfig(Vec<u8>),
@@ -103,7 +103,22 @@ fn parse(target: &str) -> Result<Command, &'static str> {
             {
                 return Err(INVALID);
             }
-            Ok(Command::Play(cmd))
+            // A struct decodes the scalar fields, while pairs preserve repeated
+            // track parameters and their order across physical outputs.
+            let pairs: Vec<(String, String)> =
+                serde_urlencoded::from_str(query).map_err(|_| INVALID)?;
+            let tracks: Vec<_> = pairs
+                .into_iter()
+                .filter_map(|(key, value)| (key == "track").then_some(value))
+                .collect();
+            if !(1..=CHANNELS).contains(&tracks.len())
+                || tracks
+                    .iter()
+                    .any(|name| name.trim().is_empty() || name == "Beat")
+            {
+                return Err(INVALID);
+            }
+            Ok(Command::Play(cmd, tracks))
         }
         _ => Err("404 Not Found"),
     }
@@ -230,7 +245,7 @@ struct Job {
     stream: TcpStream,
     play: Play,
     manual_stops: u32,
-    config: Arc<Config>,
+    key: CacheKey,
 }
 
 impl Job {
@@ -256,10 +271,8 @@ impl Job {
             return Ok(status);
         }
         let start = self.play.slave_start_time_micro;
-        let digest = self.play.sha256;
-        let tracks = &self.config.tracks;
-        let show = cache.load(digest, tracks, || {
-            download(&self.play.url(self.stream.peer_addr()?, tracks))
+        let show = cache.load(&self.key, || {
+            download(&self.play.url(self.stream.peer_addr()?, &self.key.tracks))
         })?;
 
         // The master closes its command connection when it cancels a play.
@@ -279,7 +292,7 @@ impl Job {
         state.last_command = Some(start);
         state.playing = Some(show.clone());
         drop(state);
-        cache.insert(digest, show);
+        cache.insert(self.key.clone(), show);
         log::info!("Playing {:?} at {start} us", self.play.name);
         Ok(OK)
     }
@@ -288,7 +301,7 @@ impl Job {
 struct HttpServer<S, F> {
     player: SharedPlayer,
     jobs: SyncSender<Job>,
-    config: Arc<Config>,
+    config: Config,
     save: S,
     updates: Updates<F>,
 }
@@ -316,7 +329,7 @@ impl<S: FnMut(&Config, &Config) -> Result<()>, F: Firmware> HttpServer<S, F> {
                 length,
                 prefix,
             }),
-            Ok(Command::GetConfig) => respond_json(stream, "200 OK", config.as_ref()),
+            Ok(Command::GetConfig) => respond_json(stream, "200 OK", config),
             Ok(Command::SetConfig(body)) => {
                 let next = match Config::from_json(&body) {
                     Ok(next) => next,
@@ -328,14 +341,14 @@ impl<S: FnMut(&Config, &Config) -> Result<()>, F: Firmware> HttpServer<S, F> {
                         );
                     }
                 };
-                if next != **config {
+                if next != *config {
                     if let Err(e) = save(config, &next) {
                         log::warn!("Failed to save config: {e:#}");
                         return respond(stream, "500 Internal Server Error");
                     }
-                    *config = Arc::new(next);
+                    *config = next;
                 }
-                respond_json(stream, "200 OK", config.as_ref())
+                respond_json(stream, "200 OK", config)
             }
             Ok(Command::Static(cmd)) => {
                 player
@@ -344,7 +357,7 @@ impl<S: FnMut(&Config, &Config) -> Result<()>, F: Firmware> HttpServer<S, F> {
                     .set_static(cmd.value.as_deref() == Some("1"), cmd.command_time_micro);
                 respond(stream, OK)
             }
-            Ok(Command::Play(play)) => {
+            Ok(Command::Play(play, tracks)) => {
                 // Learn the peer before checking clock readiness so a board without
                 // Internet can get its very first sync from the master on a retry.
                 let peer = stream.peer_addr()?.ip();
@@ -356,9 +369,12 @@ impl<S: FnMut(&Config, &Config) -> Result<()>, F: Firmware> HttpServer<S, F> {
                 drop(state);
                 let job = Job {
                     stream,
+                    key: CacheKey {
+                        hash: play.sha256,
+                        tracks,
+                    },
                     play,
                     manual_stops,
-                    config: config.clone(),
                 };
                 if let Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) =
                     jobs.try_send(job)
@@ -384,20 +400,12 @@ pub fn serve(
     let updates = Updates::start(firmware)?;
     let (tx, rx) = mpsc::sync_channel::<Job>(1);
     let worker = player.clone();
-    let config = Arc::new(config);
-    let mut cached_config = config.clone();
     thread::Builder::new()
         .name("download".into())
         .stack_size(32 * 1024)
         .spawn(move || {
             let mut cache = Cache::default();
             for job in rx {
-                // Each request keeps its original mapping, even during a slow download.
-                // The same show digest may select different cues after a remap.
-                if cached_config.tracks != job.config.tracks {
-                    cache = Cache::default();
-                    cached_config = job.config.clone();
-                }
                 let status = job
                     .execute(&worker, &mut cache, &download)
                     .unwrap_or_else(|e| {

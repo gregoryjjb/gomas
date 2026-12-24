@@ -14,3 +14,11 @@ tracks = [
   "Roof 7",
   "Roof 8",
 ]
+
+# Remote outputs in each device's physical pin order.
+[slaves]
+lights-d = ["Fence 5", "Fence 6", "Fence 7", "Fence 8", "Accent", "Roof 5", "Bush 1", "Bush 2"]
+lights-b = ["Bush 1", "Bush 2", "Bush 3", "Bush 4", "Roof 5", "Roof 6", "Roof 7", "Roof 8"]
+lights1 = ["Roof 1", "Roof 2", "Roof 3", "Roof 4", "Fence 9", "Fence 10"]
+lights2 = ["Roof 1", "Roof 2", "Roof 3", "Roof 4", "Fence 1", "Fence 2", "Fence 3", "Fence 4"]
+gomas-6eaa6c = ["Roof 1", "Roof 2", "Roof 3", "Roof 4", "Roof 5", "Roof 6", "Roof 7", "Roof 8"]

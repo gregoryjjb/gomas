@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/rs/zerolog/log"
@@ -38,6 +39,26 @@ const (
 	RoleSlave      Role = "slave"
 )
 
+// SlaveAssignments preserves pin order, including repeated channel names.
+type SlaveAssignments map[string][]string
+
+func hostnameKey(name string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(name), "."), ".local")
+}
+
+func (a SlaveAssignments) For(hostname string) []string {
+	return a[hostnameKey(hostname)]
+}
+
+func validateTracks(tracks []string) error {
+	for _, name := range tracks {
+		if strings.TrimSpace(name) == "" || name == BeatTrackID || !utf8.ValidString(name) {
+			return fmt.Errorf("invalid GPIO track name %q", name)
+		}
+	}
+	return nil
+}
+
 type ConfigTOML struct {
 	raw string
 
@@ -46,6 +67,7 @@ type ConfigTOML struct {
 	DataDir         string                `toml:"data_dir"`
 	Pinout          []int                 `toml:"pinout"`
 	Tracks          []string              `toml:"tracks"`
+	Slaves          SlaveAssignments      `toml:"slaves"`
 	Bias            *DurationMarshallable `toml:"bias"`
 	RestPeriod      *DurationMarshallable `toml:"rest_period"`
 	FramesPerSecond *int                  `toml:"frames_per_second"`
@@ -159,11 +181,24 @@ func ParseToml(raw string, fs GomasFS) (*ConfigTOML, error) {
 		}
 		pins[pin] = i
 	}
-	for _, name := range c.Tracks {
-		if strings.TrimSpace(name) == "" || name == BeatTrackID {
-			return nil, fmt.Errorf("invalid GPIO track name %q", name)
-		}
+	if err := validateTracks(c.Tracks); err != nil {
+		return nil, err
 	}
+	assignments := make(SlaveAssignments, len(c.Slaves))
+	for host, tracks := range c.Slaves {
+		key := hostnameKey(host)
+		if key == "" || host != strings.TrimSpace(host) {
+			return nil, fmt.Errorf("invalid slave hostname %q", host)
+		}
+		if _, exists := assignments[key]; exists {
+			return nil, fmt.Errorf("duplicate slave hostname %q", host)
+		}
+		if err := validateTracks(tracks); err != nil {
+			return nil, fmt.Errorf("slave %q: %w", host, err)
+		}
+		assignments[key] = tracks
+	}
+	c.Slaves = assignments
 
 	return &c, nil
 }
@@ -276,6 +311,10 @@ func (c *Config) DataDir() string {
 
 func (c *Config) Tracks() []string {
 	return c.toml.Load().Tracks
+}
+
+func (c *Config) Assignments() SlaveAssignments {
+	return c.toml.Load().Slaves
 }
 
 func (c *Config) Pinout() []int {

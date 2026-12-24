@@ -100,7 +100,7 @@ fn main() -> Result<()> {
     command(
         board,
         &format!(
-            "/api/playSlave?name=led-test&sha256={hash}&masterPort={port}&slaveStartTimeMicro={start}"
+            "/api/playSlave?name=led-test&sha256={hash}&masterPort={port}&slaveStartTimeMicro={start}&track=Roof+1&track=Roof+2"
         ),
     )?;
     println!("GPIO 4 and 5 should alternate three times, then both go dark and light together.");

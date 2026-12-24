@@ -187,6 +187,11 @@
                 <p class="text-sm text-slate-400">
                   {{range $i, $addr := .Addrs}}{{if $i}}, {{end}}{{$addr}}{{end}}
                 </p>
+                <p class="text-sm break-all">
+                  {{with $.Assignments.For .Hostname}}
+                    {{range $i, $track := .}}{{if $i}} · {{end}}{{$track}}{{end}}
+                  {{else}}Unassigned{{end}}
+                </p>
               </li>
             </a>
             {{end}}

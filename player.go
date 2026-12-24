@@ -3,6 +3,7 @@ package main
 import "time"
 
 type GPIO interface {
+	SetTracks([]string) error
 	Execute(map[string]bool)
 	SetAll(bool)
 }
@@ -10,6 +11,7 @@ type GPIO interface {
 // LightSequence is immutable and can be replayed from the slave cache.
 // The end time includes lighting tracks assigned to other devices.
 type LightSequence struct {
+	Outputs          []string // One track name per assigned output, in pin order.
 	Tracks           map[string][]ShowKeyframe
 	LastKeyframeTime float64
 }
@@ -29,7 +31,10 @@ type playingTrack struct {
 	remaining []ShowKeyframe
 }
 
-func (p *Player) Play(sequence *LightSequence, start time.Time) {
+func (p *Player) Play(sequence *LightSequence, start time.Time) error {
+	if err := p.gpio.SetTracks(sequence.Outputs); err != nil {
+		return err
+	}
 	p.gpio.SetAll(false)
 	p.start = start
 	p.end = sequence.LastKeyframeTime + 1 // One second after the final lighting cue.
@@ -38,6 +43,7 @@ func (p *Player) Play(sequence *LightSequence, start time.Time) {
 		p.tracks = append(p.tracks, playingTrack{name, cues})
 	}
 	p.frame = make(map[string]bool, len(p.tracks))
+	return nil
 }
 
 func (p *Player) Static(on bool) {

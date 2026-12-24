@@ -26,6 +26,20 @@ func TestEmptyGPIOConfig(t *testing.T) {
 	}
 }
 
+func TestMasterAssignments(t *testing.T) {
+	const base = "data_dir = \"/data\"\nrole = \"master\"\n[slaves]\n"
+	c := newTestConfig(t, gomas.Flags{}, nil, base+`"Garage.local" = ["Roof 2", "Roof 1", "Roof 2"]`)
+	require.Equal(t, []string{"Roof 2", "Roof 1", "Roof 2"}, c.Assignments().For("GARAGE.local."))
+	require.Empty(t, c.Assignments().For("unassigned"))
+	for _, invalid := range []string{
+		`garage = ["Beat"]`, `garage = ["  "]`, `"" = ["A"]`,
+		"Garage = [\"A\"]\ngarage = [\"B\"]",
+	} {
+		require.Error(t, c.WriteToml(base+invalid))
+	}
+	require.Equal(t, []string{"Roof 2", "Roof 1", "Roof 2"}, c.Assignments().For("garage"))
+}
+
 func TestRejectInvalidGPIOConfig(t *testing.T) {
 	fs := gomas.NewGomasMemFS()
 	require.NoError(t, fs.MkdirAll("/data", 0755))

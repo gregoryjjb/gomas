@@ -21,7 +21,7 @@ import (
 func commandTestSlave(server *httptest.Server) Slave {
 	addr := server.Listener.Addr().(*net.TCPAddr)
 	ip, _ := netip.AddrFromSlice(addr.IP)
-	return Slave{Addrs: []netip.Addr{ip.Unmap()}, Port: addr.Port}
+	return Slave{Hostname: "test", Addrs: []netip.Addr{ip.Unmap()}, Port: addr.Port}
 }
 
 func TestSlaveRegistryCommands(t *testing.T) {
@@ -45,8 +45,10 @@ func TestSlaveRegistryCommands(t *testing.T) {
 		path  string
 		query url.Values
 	}{
-		{"play", func() { registry.Play(t.Context(), "A & B + snow", strings.Repeat("ab", 32), startedAt) }, "/api/playSlave", url.Values{
-			"name": {"A & B + snow"}, "slaveStartTimeMicro": {"123456789"},
+		{"play", func() {
+			registry.Play(t.Context(), "A & B + snow", strings.Repeat("ab", 32), startedAt, SlaveAssignments{"test": {"A", "B", "A"}})
+		}, "/api/playSlave", url.Values{
+			"name": {"A & B + snow"}, "track": {"A", "B", "A"}, "slaveStartTimeMicro": {"123456789"},
 			"sha256": {strings.Repeat("ab", 32)}, "masterPort": {"1225"},
 		}},
 		{"on", func() { registry.Static(t.Context(), true) }, "/api/static", url.Values{"value": {"1"}}},
@@ -86,6 +88,63 @@ func TestSlaveCommandAddressFallback(t *testing.T) {
 	slave.Addrs = append([]netip.Addr{netip.MustParseAddr("127.0.0.2")}, slave.Addrs...)
 	require.NoError(t, sendSlaveCommand(t.Context(), slave, "/api/static", "value=1"))
 	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestMasterRoutesByHostnameAndReloadsAssignments(t *testing.T) {
+	registry := &SlaveRegistry{masterPort: 1225, slaves: make(map[string]Slave)}
+	requests := make(map[string]chan *url.URL)
+	for _, host := range []string{"front", "back", "spare"} {
+		inbox := make(chan *url.URL, 4)
+		requests[host] = inbox
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if host == "spare" {
+				t.Error("play reached an unassigned device")
+			}
+			inbox <- r.URL
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(server.Close)
+		device := commandTestSlave(server)
+		device.Hostname = host
+		registry.slaves["service-"+host] = device
+	}
+	receive := func(host string) *url.URL {
+		t.Helper()
+		select {
+		case request := <-requests[host]:
+			return request
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no command for %s", host)
+			return nil
+		}
+	}
+
+	fs := NewGomasMemFS()
+	require.NoError(t, fs.MkdirAll("/data", 0755))
+	cfg := &Config{fs: fs, tomlPath: "/gomas.toml", getEnv: func(string) string { return "" }}
+	const base = "role = \"master\"\ndata_dir = \"/data\"\n[slaves]\n"
+	require.NoError(t, cfg.WriteToml(base+`front = ["B", "A", "B"]
+back = ["C"]`))
+	handler, err := NewServerHandler(cfg, BuildInfo{}, nil, NewStorage(fs, cfg), registry)
+	require.NoError(t, err)
+	page := httptest.NewRecorder()
+	handler.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Contains(t, page.Body.String(), "B · A · B")
+	require.Equal(t, 1, strings.Count(page.Body.String(), "Unassigned"))
+
+	registry.Play(t.Context(), "song", "hash", time.UnixMicro(100), cfg.Assignments())
+	require.Equal(t, []string{"B", "A", "B"}, receive("front").Query()["track"])
+	require.Equal(t, []string{"C"}, receive("back").Query()["track"])
+
+	update := httptest.NewRecorder()
+	handler.ServeHTTP(update, httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(base+`back = ["D", "C"]`)))
+	require.Equal(t, http.StatusOK, update.Code, update.Body.String())
+	registry.Play(t.Context(), "song", "hash", time.UnixMicro(200), cfg.Assignments())
+	require.Equal(t, []string{"D", "C"}, receive("back").Query()["track"])
+	stop := receive("front")
+	require.Equal(t, "/api/static", stop.Path)
+	require.Equal(t, "0", stop.Query().Get("value"))
+	require.Equal(t, "200", stop.Query().Get("commandTimeMicro"))
 }
 
 func TestSlaveCommandDoesNotRetrySuccessOrPermanentErrors(t *testing.T) {
@@ -266,7 +325,7 @@ func TestSlaveRegistryNewCommandCancelsPrevious(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	registry := &SlaveRegistry{masterPort: 1225, slaves: map[string]Slave{"roof": commandTestSlave(server)}}
-	registry.Play(ctx, "show", "hash", time.Now())
+	registry.Play(ctx, "show", "hash", time.Now(), SlaveAssignments{"test": {"Roof"}})
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):

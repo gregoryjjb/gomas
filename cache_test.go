@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
-	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -28,13 +27,24 @@ func (testSpeaker) Play(r io.ReadCloser) (time.Time, error) {
 func (testSpeaker) Stop()  {}
 func (testSpeaker) Close() {}
 
-type testLights chan map[string]bool
+type testLights struct {
+	outputs []string
+	frames  chan []bool
+}
 
-func (lights testLights) Execute(frame map[string]bool) { lights <- maps.Clone(frame) }
-func (lights testLights) SetAll(bool)                   {}
+func (l *testLights) SetTracks(names []string) error { l.outputs = names; return nil }
+func (l *testLights) Execute(frame map[string]bool) {
+	states := make([]bool, len(l.outputs))
+	for i, name := range l.outputs {
+		states[i] = frame[name]
+	}
+	l.frames <- states
+}
+func (*testLights) SetAll(bool) {}
 
 type masterLights struct{ allOn atomic.Bool }
 
+func (*masterLights) SetTracks([]string) error       { return nil }
 func (lights *masterLights) Execute(map[string]bool) {}
 func (lights *masterLights) SetAll(on bool)          { lights.allOn.Store(on) }
 
@@ -48,8 +58,8 @@ func TestMasterAndGoSlave(t *testing.T) {
 		"Other":{"keyframes":[{"ts":0,"value":1}]},
 		"Unmapped":{"keyframes":[{"ts":60,"value":1}]}
 	}}`
-	cfg := slaveConfig(track, "missing", track)
-	lights := make(testLights, 10)
+	cfg := slaveConfig()
+	lights := &testLights{frames: make(chan []bool, 10)}
 	slaveController := NewController(t.Context(), cfg, nil, testSpeaker{}, lights, nil)
 	slaveHandler, err := NewServerHandler(cfg, BuildInfo{}, slaveController, nil, nil)
 	require.NoError(t, err)
@@ -57,7 +67,10 @@ func TestMasterAndGoSlave(t *testing.T) {
 	defer slave.Close()
 
 	masterConfig := &Config{getEnv: func(string) string { return "" }}
-	masterConfig.toml.Store(&ConfigTOML{Role: RoleMaster, Tracks: []string{"Other"}})
+	assign := func(tracks ...string) {
+		masterConfig.toml.Store(&ConfigTOML{Role: RoleMaster, Tracks: []string{"Other"}, Slaves: SlaveAssignments{"test": tracks}})
+	}
+	assign(track, "missing", track)
 	storage := &Storage{fs: afero.NewMemMapFs()}
 	for _, id := range []string{name, "second"} {
 		require.NoError(t, storage.WriteRawShowData(id, strings.NewReader(raw)))
@@ -70,10 +83,8 @@ func TestMasterAndGoSlave(t *testing.T) {
 	require.NoError(t, err)
 	var downloads atomic.Int32
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		expected := url.Values{"track": {track, "missing"}}
-		if downloads.Add(1) > 3 {
-			expected = url.Values{"track": {"Other"}}
-		}
+		downloads.Add(1)
+		expected := url.Values{"track": distinctTracks(masterConfig.Assignments().For("test"))}
 		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/playback") || r.URL.RawQuery != expected.Encode() {
 			t.Errorf("unexpected download: %s %s", r.Method, r.URL)
 		}
@@ -82,11 +93,11 @@ func TestMasterAndGoSlave(t *testing.T) {
 	defer master.Close()
 	registry.masterPort = commandTestSlave(master).Port
 
-	play := func(id string, want map[string]bool, count int32) {
+	play := func(id string, want []bool, count int32) {
 		t.Helper()
 		controller.Play(id)
 		select {
-		case frame := <-lights:
+		case frame := <-lights.frames:
 			require.Equal(t, want, frame)
 		case <-time.After(3 * time.Second):
 			t.Fatal("no GPIO frame from slave")
@@ -94,18 +105,22 @@ func TestMasterAndGoSlave(t *testing.T) {
 		require.Equal(t, count, downloads.Load())
 	}
 
-	on := map[string]bool{track: true}
+	on := []bool{true, false, true}
 	play(name, on, 1)
-	play("second", on, 2)
-	play(name, on, 2) // Replaying a cached sequence needs a fresh cursor.
+	play("second", on, 1) // Different names with the same show hash share cues.
+	play(name, on, 1)
 	edited := strings.Replace(raw, `"value":1`, `"value":0`, 1)
 	require.NoError(t, storage.WriteRawShowData(name, strings.NewReader(edited)))
-	play(name, map[string]bool{track: false}, 3)
-	play("second", on, 3) // Replacing one revision preserves other entries.
+	play(name, []bool{false, false, false}, 2)
+	play("second", on, 2)
 
-	cfg.toml.Store(&ConfigTOML{Role: RoleSlave, Tracks: []string{"Other"}})
-	play("second", map[string]bool{"Other": true}, 4)
-	play(name, map[string]bool{"Other": true}, 5)
+	// Identical distinct names can still drive different physical pins.
+	assign(track, track, "missing")
+	play("second", []bool{true, true, false}, 3)
+	assign("missing", track)
+	play("second", []bool{false, true}, 4)
+	assign(track, "missing", track)
+	play("second", on, 4) // Switching back reuses the first mapping.
 
 	// A failed switch must stop the previous sequence on both devices.
 	require.False(t, local.allOn.Load())
@@ -115,7 +130,7 @@ func TestMasterAndGoSlave(t *testing.T) {
 		return controller.State() == StateIdle && local.allOn.Load() && slaveController.State() == StateIdle
 	}, 2*time.Second, time.Millisecond)
 
-	play(name, map[string]bool{"Other": true}, 5)
+	play("second", on, 4)
 	controller.Static(false)
 	require.Eventually(t, func() bool { return slaveController.State() == StateIdle }, 2*time.Second, time.Millisecond)
 }

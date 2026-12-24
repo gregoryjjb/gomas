@@ -56,27 +56,29 @@ playlists. The [player](player.go) applies lighting cues to GPIO.
 
 ## GPIO mapping and playback
 
-The controller's TOML config defines GPIO pins and track assignments separately:
+For local playback, the controller pairs its own BCM pins and tracks in TOML.
 
 ```toml
 pinout = [2, 3, 4, 17]
 tracks = ["Roof 1", "Roof 2", "Roof 1"]
 ```
 
-Entries pair by position: Roof 2 drives GPIO 3, while Roof 1 drives GPIO 2 and
+Entries pair by position. Roof 2 drives GPIO 3, while Roof 1 drives GPIO 2 and
 GPIO 4. These are BCM GPIO numbers. Track names are exact, case-sensitive show
 map keys. Show object order does not control wiring.
 
-Fewer tracks than pins is allowed, including no tracks; more tracks than pins
+Fewer tracks than pins is allowed, including no tracks. Assigning more tracks than pins
 is an error. Duplicate track names drive all their assigned pins. Duplicate
 GPIO pins, blank names, and mappings for `Beat` are rejected. A controller can
 play audio with no matching tracks. New shows contain each configured track
 name once, even when it is assigned to multiple pins.
 
-The hardware and simulator build the mapping during initialization. Restart
-after changing either array. All listed pins initialize low. Named playback
-events affect assigned pins; SetAll (including static and idle/rest states)
-affects every listed pin, including pins without a track assignment.
+For remote playback, the master looks up the slave's hostname in its
+[`[slaves]` table](readme.md#linking-multiple-instances). The Go slave pairs
+that ordered list with its own `pinout`. ESP32 outputs use GPIO 4 through 11.
+Each play binds the mapping for that run. Edits to the master's assignments
+apply to the next play. The master includes remote and local tracks when
+creating a show. Manual static commands affect all pins, including unassigned pins.
 
 All mapped channels start off. Each keyframe sets a state that persists until
 another keyframe changes it. Each tick catches up through all due keyframes,
@@ -100,8 +102,19 @@ the show-data PUT endpoint rejects them to prevent accidentally overwriting a sh
 
 ## Filtered playback
 
-Go and ESP32 slaves use the original show hash in the play command to
-identify a cached revision. On a miss they request just their lighting tracks with
+The master sends each assigned device a `GET /api/playSlave` with `name`,
+`sha256` (64 hex digits), `slaveStartTimeMicro` (Unix microseconds),
+`masterPort`, and one URL-encoded `track` parameter per assigned output.
+The slave takes the master's IP from the incoming connection. The list
+must contain at least one track and fit the device's available pins.
+
+Both slave implementations key the cache by the original show hash and
+the exact ordered list of track names, including repetitions. For example,
+`track=A&track=B&track=A` and `track=A&track=A&track=B` have different
+keys but request the same two tracks on a miss with
+`GET /api/shows/Song/playback?track=A&track=B`.
+
+For a show with spaces in the channel names, use
 `GET /api/shows/Song/playback?track=Roof%201&track=Roof%202`. Use one
 URL-encoded `track` parameter per case-sensitive name. The server keeps
 the first occurrence of each name in request order. Missing tracks have

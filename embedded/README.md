@@ -17,7 +17,7 @@ Use one resistor per LED and a common GND. Leave the other outputs disconnected.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | GPIO | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
 
-These are the defaults. Change them with [the configuration endpoint](#configure-a-board) after flashing.
+This example uses the Roof 1 through Roof 8 assignment on the master. The board always uses the GPIO order shown above.
 
 ## Update over Wi-Fi
 
@@ -46,25 +46,21 @@ Use the script for both installation and updates. The raw Cargo executable is un
 
 - `GET /version` returns JSON with the Cargo package `version`, the original ELF's `sha256`, the running `slot` and a `confirmed` flag.
 - `POST /ota` accepts the raw signed application binary with `Content-Type: application/octet-stream` and a fixed `Content-Length` up to 4 MiB. The board writes the inactive slot in 4 KiB sectors. HTTP 202 means the image was verified and selected for reboot. HTTP 422 indicates a failed update. HTTP 503 means another upload or trial boot is in progress.
-- Updates can start during a show. Flash writes may briefly delay cues. The reboot stops playback and clears the in-memory show cache. Hostname and track assignments persist.
+- Updates can start during a show. Flash writes may briefly delay cues. The reboot stops playback and clears the in-memory show cache. The saved hostname persists. The master sends the track assignment with each play.
 - On the first boot after OTA, the board must join Wi-Fi, obtain an IP address and pass a local `/version` check. A reset before confirmation or a 60-second startup timeout triggers [ESP-IDF rollback](https://docs.espressif.com/projects/esp-idf/en/v5.5.5/esp32s3/api-reference/system/ota.html#app-rollback). If the upload disconnects, check `/version` before retrying. A board that cannot reconnect can be recovered over USB.
 
 ## Configure a board
 
-`GET /config` returns the board's hostname and track assignments as JSON. `POST /config` replaces both fields and returns the saved configuration with HTTP 200. Use the IP address so the connection still works after renaming the board. These endpoints are unauthenticated. Keep them on a trusted LAN.
+`GET /config` returns the hostname as JSON. `POST /config` saves it and returns the updated JSON. Use the board's IP address when renaming it. These endpoints are unauthenticated. Keep them on a trusted LAN.
 
 ```powershell
 $url = 'http://192.168.1.50/config' # substitute the board's IP
-$config = Invoke-RestMethod -Uri $url
-$config.hostname = 'gomas-garage'
-$config.tracks = @('Roof 9', 'Roof 10', 'Roof 11', 'Roof 12')
-Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json' -Body ($config | ConvertTo-Json)
+Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json' -Body '{"hostname":"gomas-garage"}'
 ```
 
-- `hostname` defaults to `gomas-` followed by the last six hex digits of the Wi-Fi MAC. Use a unique name of 1–63 ASCII letters, digits or internal hyphens. Omit `.local`. The board updates its mDNS hostname and the name advertised to the master when saved. Discovery may take a moment to refresh.
-- `tracks` takes zero to eight case-sensitive show track names in GPIO order starting at GPIO 4. Names can repeat. Blank names and the reserved `Beat` track are invalid. Unassigned outputs stay off during a show. Static and idle states still affect all eight outputs.
-- A show already requested keeps its mapping. The next play request uses the new mapping and fetches fresh show data if the track list changed.
-- Send a JSON object with both fields, a `Content-Length` of at most 2048 bytes and `Content-Type: application/json`. Invalid settings return HTTP 400. Valid changes persist in NVS across restarts. Sending the same settings again skips the flash write. Wi-Fi credentials are separate and never returned by this API.
+The hostname defaults to `gomas-` followed by the last six hex digits of the Wi-Fi MAC. Choose a unique name of 1–63 ASCII letters, digits or internal hyphens. Omit `.local`. The board updates mDNS when saved. Also rename its entry in the master's `[slaves]` table. Discovery may take a moment to refresh.
+
+Send only the `hostname` field, with a `Content-Length` of at most 2048 bytes and `Content-Type: application/json`. Invalid settings return HTTP 400. The hostname persists in NVS. Updating older firmware preserves the saved hostname and ignores the previous local tracks. Wi-Fi credentials are separate and never returned by this API.
 
 ## Clock and onboard LED
 
@@ -94,7 +90,7 @@ curl.exe -i "http://${board}/api/static?value=1"
 curl.exe -i "http://${board}/api/static?value=0"
 ```
 
-Both requests should return HTTP 204. To test timed playback without a running master, run the following with the PC clock synchronized. The example serves [a short two-light show](examples/led_test.rs) to the specified board on a temporary TCP port. Allow inbound connections for the test on your private LAN.
+Both requests should return HTTP 204. To test timed playback without a running master, run the following with the PC clock synchronized. The example assigns GPIO 4 and 5 for this play and serves [a short two-light show](examples/led_test.rs) to the specified board on a temporary TCP port. Allow inbound connections for the test on your private LAN.
 
 ```powershell
 cargo run --locked --example led_test -- $board
@@ -106,6 +102,15 @@ GPIO 4 and GPIO 5 should alternate three times, starting with GPIO 4. Each LED s
 
 Keep both devices on a trusted LAN with multicast enabled. Commands are unauthenticated. The board advertises `_gomas._tcp` on port 80. The Go master discovers this port automatically and keeps its own listening port. The board's MAC-based service ID stays stable when the hostname changes. In the repository root, set `role = "master"` in `gomas.toml` and start the master with a reachable IPv4 address. The development script forces loopback.
 
+Add the board's hostname and outputs at the end of the [master configuration](../readme.md#linking-multiple-instances) before upgrading the board. Use the actual hostname advertised by your ESP32.
+
+```toml
+[slaves]
+gomas-garage = ["Roof 1", "Roof 2", "Roof 3", "Roof 4", "Roof 5", "Roof 6", "Roof 7", "Roof 8"]
+```
+
+The list assigns one to eight outputs in GPIO order. Repeated names drive multiple pins. Blank names and `Beat` are invalid. Unassigned outputs stay off during playback. Static commands affect all eight outputs.
+
 ```powershell
 $env:HOST = '0.0.0.0'
 go run .
@@ -113,10 +118,10 @@ go run .
 
 Look for the board on the master's home page, then try static and a show. Permit inbound TCP on the master's listening port and mDNS on UDP 5353 on the private LAN.
 
-- `GET /api/playSlave` uses the master's Unix microsecond start, show name, SHA-256 and port. The board uses the original show hash only as a cache key. On a miss it requests its distinct configured tracks from the master's [playback endpoint](../FORMAT.md#filtered-playback). The board validates track names and cue data without hashing the response. Late downloads join at the current cue.
+- `GET /api/playSlave` uses the master's Unix microsecond start, show name, SHA-256 and port. The master sends an ordered list of repeated `track` parameters. The board uses the original show hash and exact list as its cache key. On a miss it requests its distinct configured tracks from the master's [playback endpoint](../FORMAT.md#filtered-playback). The board validates track names and cue data without hashing the response. Late downloads join at the current cue.
 - `GET /api/static?value=0|1` stops playback. The optional `commandTimeMicro` shares ordering with play commands. Duplicate and older timestamps are acknowledged without restarting playback.
 - GPIO updates sample absolute time every 5 ms. Match `BIAS_US` to the master's `bias` (default 100 ms). Actual alignment depends on the network, clocks and audio hardware. Outputs boot low and return high one second after the final non-Beat cue, including unmapped tracks.
-- The 1 MiB response limit applies to the bytes received. Filtered playback can therefore use a larger original show. Oversized downloads return HTTP 413 so the master stops retrying. The cache holds up to 32 shows within a separate 1 MiB playback data budget. Rebooting clears the cache. A first download can miss early cues.
+- The 1 MiB response limit applies to the bytes received. Filtered playback can therefore use a larger original show. An oversized download or decoded sequence returns HTTP 413 so the master stops retrying. The cache holds up to 32 shows within a separate 1 MiB playback data budget. Rebooting clears the cache. A first download can miss early cues.
 - At 115200 baud the serial log reports response bytes and header, body and processing times in milliseconds on a cache miss. A cache hit skips the download and decoding.
 
 ## Host checks

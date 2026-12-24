@@ -83,7 +83,6 @@ fn ota_server() -> (SocketAddr, SharedPlayer, Arc<TestFirmware>) {
         player.clone(),
         Config {
             hostname: "test".into(),
-            tracks: MAPPING.map(String::from).into(),
         },
         |_, _| Ok(()),
         |_| Ok(packet()),
@@ -190,7 +189,6 @@ fn start_with_config(
     let player = SharedPlayer::default();
     let config = Config {
         hostname: "gomas-test".into(),
-        tracks: MAPPING.map(String::from).into(),
     };
     serve(
         listener,
@@ -247,9 +245,15 @@ fn post(addr: SocketAddr, config: &Value) -> (u16, String) {
 }
 
 fn play(raw: &[u8], start: i64) -> String {
+    play_with_tracks(raw, start, &MAPPING)
+}
+
+fn play_with_tracks(raw: &[u8], start: i64, tracks: &[&str]) -> String {
+    let params: Vec<_> = tracks.iter().map(|name| ("track", name)).collect();
+    let query = serde_urlencoded::to_string(params).unwrap();
     let digest = hex::encode_upper(Sha256::digest(raw));
     format!(
-        "/api/playSlave?name=A+%26+B+%2B+snow%23one&sha256={digest}&masterPort=3344&slaveStartTimeMicro={start}"
+        "/api/playSlave?name=A+%26+B+%2B+snow%23one&sha256={digest}&masterPort=3344&slaveStartTimeMicro={start}&{query}"
     )
 }
 
@@ -337,6 +341,10 @@ fn invalid_parameters_never_reach_the_master() {
     sync_clock(&player);
     let valid = play(RAW, 123);
     for target in [
+        play_with_tracks(RAW, 123, &[]),
+        play_with_tracks(RAW, 123, &["   "]),
+        play_with_tracks(RAW, 123, &["Beat"]),
+        play_with_tracks(RAW, 123, &["Roof 1"; CHANNELS + 1]),
         valid.replace("3344", "0"),
         valid.replace("masterPort=3344", "masterPort=65536"),
         valid.replace("sha256=", "sha256=x"),
@@ -353,7 +361,7 @@ fn invalid_parameters_never_reach_the_master() {
 }
 
 #[test]
-fn only_the_play_command_hash_controls_cache_reuse() {
+fn changed_show_hash_fetches_new_cues() {
     let count = Arc::new(AtomicUsize::new(0));
     let downloads = count.clone();
     let (addr, player) = start(move |_| {
@@ -460,6 +468,17 @@ fn stop_supersedes_a_slow_play() {
 }
 
 #[test]
+fn upgrade_preserves_a_saved_hostname_but_ignores_previous_assignments() {
+    let old = json!({"hostname":"garage","tracks":MAPPING}).to_string();
+    let config = Config::from_storage(old.as_bytes()).unwrap();
+    assert_eq!(
+        serde_json::to_value(config).unwrap(),
+        json!({"hostname":"garage"})
+    );
+    assert!(Config::from_json(old.as_bytes()).is_err());
+}
+
+#[test]
 fn config_is_saved_once_and_failed_updates_keep_previous_settings() {
     let (saved, writes) = mpsc::channel();
     let (addr, _) = start_with_config(
@@ -473,24 +492,18 @@ fn config_is_saved_once_and_failed_updates_keep_previous_settings() {
         },
         |_| panic!("config shouldn't download a show"),
     );
-    let original = json!({"hostname":"gomas-test", "tracks":MAPPING});
+    let original = json!({"hostname":"gomas-test"});
     assert_eq!(read_config(addr), original);
-    assert_eq!(
-        post(addr, &json!({"hostname":"no-space","tracks":[]})).0,
-        500
-    );
+    assert_eq!(post(addr, &json!({"hostname":"no-space"})).0, 500);
     assert_eq!(read_config(addr), original);
 
-    let next = json!({"hostname":"gomas-garage", "tracks":["Étoile", "Étoile"]});
+    let next = json!({"hostname":"gomas-garage"});
     let (status, body) = post(addr, &next);
     assert_eq!(status, 200);
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), next);
     assert_eq!(read_config(addr), next);
     let saved = writes.try_recv().unwrap();
-    assert_eq!(
-        Config::from_json(&saved).unwrap().tracks,
-        ["Étoile", "Étoile"]
-    );
+    assert_eq!(Config::from_json(&saved).unwrap().hostname, "gomas-garage");
     assert_eq!(post(addr, &next).0, 200);
     assert!(writes.try_recv().is_err());
 }
@@ -499,7 +512,7 @@ fn config_is_saved_once_and_failed_updates_keep_previous_settings() {
 fn fragmented_post_is_read_in_full_and_truncated_post_is_rejected() {
     let (addr, _) = start(|_| unreachable!());
     let initial = read_config(addr);
-    let next = json!({"hostname":"patio","tracks":["One","Two"]});
+    let next = json!({"hostname":"patio"});
     let body = next.to_string();
     for complete in [false, true] {
         let mut client = TcpStream::connect(addr).unwrap();
@@ -530,14 +543,10 @@ fn bad_configs_are_rejected_before_saving() {
     let initial = read_config(addr);
     for invalid in [
         json!({}),
-        json!({"hostname":"board"}),
         json!({"tracks":[]}),
-        json!(["board", ["Roof 1"]]),
-        json!({"hostname":"board","tracks":[],"bias":5}),
-        json!({"hostname":"board","tracks":[" "]}),
-        json!({"hostname":"board","tracks":["Beat"]}),
-        json!({"hostname":"board","tracks":["a","b","c","d","e","f","g","h","i"]}),
-        json!({"hostname":"board","tracks":[null]}),
+        json!(["board"]),
+        json!({"hostname":"board","bias":5}),
+        json!({"hostname":"board","tracks":["Roof 1"]}),
     ] {
         assert_eq!(post(addr, &invalid).0, 400, "{invalid}");
     }
@@ -550,7 +559,7 @@ fn bad_configs_are_rejected_before_saving() {
         "🚥",
         &"a".repeat(64),
     ] {
-        assert_eq!(post(addr, &json!({"hostname":name,"tracks":[]})).0, 400);
+        assert_eq!(post(addr, &json!({"hostname":name})).0, 400);
     }
     for (headers, status) in [
         ("", 411),
@@ -573,50 +582,38 @@ fn bad_configs_are_rejected_before_saving() {
 }
 
 #[test]
-fn remap_during_download_applies_to_next_play_even_for_the_same_hash() {
-    let (started, wait) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
-    let calls = AtomicUsize::new(0);
+fn cache_keys_preserve_order_repeats_and_previous_assignments() {
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let calls = downloads.clone();
     let (addr, player) = start(move |url| {
-        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
-            started.send(())?;
-            blocked.recv_timeout(Duration::from_secs(3))?;
-            return Ok(packet());
-        }
+        calls.fetch_add(1, Ordering::Relaxed);
+        let query = url.split_once('?').unwrap().1;
+        let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query)?;
+        assert_eq!(pairs.len(), 2, "each track should be fetched once");
         let mut body = b"GOM1".to_vec();
         body.extend(2_f64.to_le_bytes());
-        if url.ends_with("?track=Roof%202&track=Roof%201") {
-            for name in ["Roof 2", "Roof 1"] {
-                body.extend((name.len() as u32).to_le_bytes());
-                body.extend(name.as_bytes());
-                body.extend(1_u32.to_le_bytes());
-                body.extend(0_f64.to_le_bytes());
-                body.push(u8::from(name == "Roof 1"));
-            }
-        } else {
-            assert!(url.ends_with("/playback"));
+        for (_, name) in pairs {
+            body.extend((name.len() as u32).to_le_bytes());
+            body.extend(name.as_bytes());
+            body.extend(1_u32.to_le_bytes());
+            body.extend(0_f64.to_le_bytes());
+            body.push(u8::from(name == "É + &"));
         }
         Ok(body)
     });
     sync_clock(&player);
-    let pending = std::thread::spawn(move || get(addr, &play(RAW, 100)));
-    wait.recv_timeout(Duration::from_secs(3)).unwrap();
-    let next = json!({"hostname":"new","tracks":["Roof 2","Roof 1"]});
-    assert_eq!(post(addr, &next).0, 200);
-    release.send(()).unwrap();
-    assert_eq!(pending.join().unwrap(), 204);
-    assert_eq!(
-        player.lock().unwrap().frame(100, 0),
-        [true, false, true, false, false, false, false, false]
-    );
-    assert_eq!(get(addr, &play(RAW, 200)), 204);
-    assert_eq!(
-        player.lock().unwrap().frame(200, 0),
-        [false, true, false, false, false, false, false, false]
-    );
-    assert_eq!(post(addr, &json!({"hostname":"new","tracks":[]})).0, 200);
-    assert_eq!(get(addr, &play(RAW, 300)), 204);
-    assert_eq!(player.lock().unwrap().frame(300, 0), OFF);
-    assert_eq!(get(addr, "/api/static?value=1"), 204);
-    assert_eq!(player.lock().unwrap().frame(300, 0), ON);
+    let a = "É + &";
+    let b = "Roof 2";
+    for (time, tracks, expected, count) in [
+        (100, [a, b, a], [true, false, true], 1),
+        (200, [a, a, b], [true, true, false], 2),
+        (300, [b, a, a], [false, true, true], 3),
+        (400, [a, b, a], [true, false, true], 3),
+    ] {
+        assert_eq!(get(addr, &play_with_tracks(RAW, time, &tracks)), 204);
+        let frame = player.lock().unwrap().frame(time, 0);
+        assert_eq!(frame[..3], expected);
+        assert_eq!(frame[3..], [false; CHANNELS - 3]);
+        assert_eq!(downloads.load(Ordering::Relaxed), count);
+    }
 }

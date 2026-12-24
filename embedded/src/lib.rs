@@ -85,19 +85,24 @@ impl Player {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CacheKey {
+    hash: [u8; 32],
+    tracks: Vec<String>, // Exact pin order, including repeats.
+}
+
 // Only the download worker owns the cache. The playing show stays alive
 // independently, so network I/O and decoding never hold the player lock.
 #[derive(Default)]
-struct Cache(VecDeque<([u8; 32], Arc<Show>)>);
+struct Cache(VecDeque<(CacheKey, Arc<Show>)>);
 
 impl Cache {
     fn load(
         &self,
-        digest: [u8; 32],
-        mapping: &[String],
+        key: &CacheKey,
         download: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Arc<Show>> {
-        if let Some((_, hit)) = self.0.iter().find(|(key, _)| key == &digest) {
+        if let Some((_, hit)) = self.0.iter().find(|(cached, _)| cached == key) {
             log::info!("Show cache hit");
             return Ok(hit.clone());
         }
@@ -105,14 +110,14 @@ impl Cache {
         let raw = download()?;
         check_show_size(raw.len())?;
         let start = Instant::now();
-        let show = Arc::new(Show::decode(&raw, mapping)?);
+        let show = Arc::new(Show::decode(&raw, &key.tracks)?);
         log::info!("Show load: decode {} ms", start.elapsed().as_millis());
         Ok(show)
     }
 
-    fn insert(&mut self, digest: [u8; 32], show: Arc<Show>) {
-        self.0.retain(|(key, _)| key != &digest);
-        self.0.push_front((digest, show));
+    fn insert(&mut self, key: CacheKey, show: Arc<Show>) {
+        self.0.retain(|(cached, _)| *cached != key);
+        self.0.push_front((key, show));
         let mut bytes = 0;
         let keep = self
             .0

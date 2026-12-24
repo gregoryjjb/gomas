@@ -130,6 +130,10 @@ func parseFlags(args []string) (Flags, error) {
 
 type concreteGPIO struct{}
 
+func (concreteGPIO) SetTracks(tracks []string) error {
+	return gpio.SetTracks(tracks)
+}
+
 func (c concreteGPIO) Execute(states map[string]bool) {
 	gpio.Execute(states)
 }

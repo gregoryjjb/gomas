@@ -35,6 +35,8 @@ func TestPlaySlaveEndpoint(t *testing.T) {
 	}{
 		{name: "matching", status: http.StatusNoContent},
 		{name: "uppercase digest", param: "sha256", value: strings.ToUpper(hash), status: http.StatusNoContent},
+		{name: "blank track", param: "track", value: " ", status: http.StatusBadRequest},
+		{name: "Beat track", param: "track", value: "Beat", status: http.StatusBadRequest},
 		{name: "missing name", param: "name", status: http.StatusBadRequest},
 		{name: "invalid name", param: "name", value: "../show", status: http.StatusBadRequest},
 		{name: "missing hash", param: "sha256", status: http.StatusBadRequest},
@@ -60,10 +62,10 @@ func TestPlaySlaveEndpoint(t *testing.T) {
 				role = RoleSlave
 			}
 			config := &Config{getEnv: func(string) string { return "" }}
-			config.toml.Store(&ConfigTOML{Role: role})
+			config.toml.Store(&ConfigTOML{Role: role, Pinout: []int{4}})
 			handler, controller := slaveCommandHandler(t, config)
 			query := url.Values{
-				"name": {name}, "sha256": {hash}, "masterPort": {strconv.Itoa(port)},
+				"name": {name}, "track": {"Roof"}, "sha256": {hash}, "masterPort": {strconv.Itoa(port)},
 				"slaveStartTimeMicro": {MarshalStartTime(startedAt)},
 			}
 			if tc.param != "" {
@@ -88,9 +90,9 @@ func TestPlaySlaveEndpoint(t *testing.T) {
 	}
 }
 
-func slaveConfig(tracks ...string) *Config {
+func slaveConfig() *Config {
 	config := &Config{getEnv: func(string) string { return "" }}
-	config.toml.Store(&ConfigTOML{Role: RoleSlave, Tracks: tracks})
+	config.toml.Store(&ConfigTOML{Role: RoleSlave, Pinout: []int{4, 5, 6}})
 	return config
 }
 
@@ -104,16 +106,16 @@ func slaveCommandHandler(t *testing.T, config *Config) (http.Handler, *Controlle
 }
 
 func timingCommand(name string, start time.Time) commandPlay {
-	return commandPlay{id: name, startedAt: start, sequence: &LightSequence{Tracks: map[string][]ShowKeyframe{}}}
+	return commandPlay{id: name, startedAt: start, sequence: &LightSequence{Outputs: []string{"Roof"}, Tracks: map[string][]ShowKeyframe{"Roof": {}}}}
 }
 
 func timingMaster(t *testing.T, name string) int {
 	t.Helper()
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/shows/"+name+"/playback" || r.URL.RawQuery != "" {
+		if r.URL.Path != "/api/shows/"+name+"/playback" || r.URL.RawQuery != "track=Roof" {
 			t.Errorf("unexpected timing request: %s", r.URL)
 		}
-		w.Write((&Playback{}).encodeTracks(nil))
+		w.Write((&Playback{}).encodeTracks([]string{"Roof"}))
 	}))
 	t.Cleanup(master.Close)
 	return commandTestSlave(master).Port
@@ -128,7 +130,7 @@ func slaveRequest(path string) *http.Request {
 func slavePlayURL(raw string, timestamp int64, port int) string {
 	digest := sha256.Sum256([]byte(raw))
 	return "/api/playSlave?" + url.Values{
-		"name": {"show"}, "sha256": {hex.EncodeToString(digest[:])},
+		"name": {"show"}, "track": {"Roof"}, "sha256": {hex.EncodeToString(digest[:])},
 		"masterPort": {strconv.Itoa(port)}, "slaveStartTimeMicro": {strconv.FormatInt(timestamp, 10)},
 	}.Encode()
 }
@@ -181,32 +183,15 @@ func TestSlaveConcurrentDuplicateCommands(t *testing.T) {
 	require.Len(t, controller.commandChannel, 1)
 }
 
-func TestSlaveRemapDuringDownload(t *testing.T) {
-	config := slaveConfig("old")
-	handler, controller := slaveCommandHandler(t, config)
-	var downloads atomic.Int32
-	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if downloads.Add(1) == 1 {
-			config.toml.Store(&ConfigTOML{Role: RoleSlave, Tracks: []string{"new"}})
-		}
-		w.Write((&Playback{}).encodeTracks(r.URL.Query()["track"]))
-	}))
-	defer master.Close()
-	path := slavePlayURL("revision", 200, commandTestSlave(master).Port)
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, slaveRequest(path))
-	require.Equal(t, http.StatusInternalServerError, response.Code)
-	require.Empty(t, controller.commandChannel)
-
-	// The master can retry the same timestamp using the new mapping.
-	retry := httptest.NewRecorder()
-	handler.ServeHTTP(retry, slaveRequest(path))
-	require.Equal(t, http.StatusNoContent, retry.Code)
-	require.EqualValues(t, 2, downloads.Load())
-	require.Len(t, controller.commandChannel, 1)
-	tracks := (<-controller.commandChannel).(commandPlay).sequence.Tracks
-	require.Contains(t, tracks, "new")
-	require.NotContains(t, tracks, "old")
+func TestSlaveRejectsMissingOrExcessOutputs(t *testing.T) {
+	handler, controller := slaveCommandHandler(t, slaveConfig())
+	url := slavePlayURL("revision", 200, 1225)
+	for _, path := range []string{strings.Replace(url, "&track=Roof", "", 1), url + "&track=B&track=C&track=D"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, slaveRequest(path))
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		require.Empty(t, controller.commandChannel)
+	}
 }
 
 func TestSlaveNewerStopSupersedesDownloadingPlay(t *testing.T) {
@@ -230,7 +215,7 @@ func testStopDuringDownload(t *testing.T, stopURL string) {
 			close(started)
 			<-release
 		}
-		w.Write((&Playback{}).encodeTracks(nil))
+		w.Write((&Playback{}).encodeTracks([]string{"Roof"}))
 	}))
 	defer master.Close()
 	// Release even if an assertion fails before the download completes.
@@ -322,7 +307,7 @@ func TestSlaveDownloadFailures(t *testing.T) {
 						return
 					}
 				}
-				w.Write((&Playback{}).encodeTracks(nil))
+				w.Write((&Playback{}).encodeTracks([]string{"Roof"}))
 			}))
 			defer master.Close()
 			port := commandTestSlave(master).Port

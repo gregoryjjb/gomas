@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
-	"unicode/utf8"
 )
 
 // Playback is an immutable snapshot. The digest and the cues must come from
@@ -50,6 +48,7 @@ func (show *Playback) lastKeyframeTime() float64 {
 // LightSequence shares the immutable cues with the local show.
 func (show *Playback) LightSequence(names []string) *LightSequence {
 	seq := &LightSequence{
+		Outputs:          names,
 		Tracks:           make(map[string][]ShowKeyframe, len(names)),
 		LastKeyframeTime: show.lastKeyframeTime(),
 	}
@@ -115,6 +114,9 @@ func decodeTracks(data []byte, names []string) (*LightSequence, error) {
 	data = data[12:]
 	tracks := make(map[string][]ShowKeyframe, len(names))
 	for _, name := range names {
+		if _, seen := tracks[name]; seen {
+			continue
+		}
 		if len(data) < 8+len(name) || order.Uint32(data) != uint32(len(name)) || string(data[4:4+len(name)]) != name {
 			return nil, fmt.Errorf("expected playback track %q", name)
 		}
@@ -140,7 +142,7 @@ func decodeTracks(data []byte, names []string) (*LightSequence, error) {
 	if len(data) != 0 {
 		return nil, fmt.Errorf("unexpected trailing playback data")
 	}
-	return &LightSequence{Tracks: tracks, LastKeyframeTime: last}, nil
+	return &LightSequence{Outputs: names, Tracks: tracks, LastKeyframeTime: last}, nil
 }
 
 func playbackHandler(controller *Controller, storage *Storage) HandlerWithError {
@@ -154,10 +156,8 @@ func playbackHandler(controller *Controller, storage *Storage) HandlerWithError 
 			return validationErr(err)
 		}
 		names := distinctTracks(query["track"])
-		for _, track := range names {
-			if strings.TrimSpace(track) == "" || track == BeatTrackID || !utf8.ValidString(track) {
-				return fmt.Errorf("%w: invalid lighting track", ErrValidation)
-			}
+		if err := validateTracks(names); err != nil {
+			return validationErr(err)
 		}
 
 		show := controller.activePlayback(name)

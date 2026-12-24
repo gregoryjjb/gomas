@@ -20,8 +20,9 @@ import (
 
 type mockGPIO struct{}
 
-func (mockGPIO) Execute(map[string]bool) {}
-func (mockGPIO) SetAll(bool)             {}
+func (mockGPIO) SetTracks([]string) error { return nil }
+func (mockGPIO) Execute(map[string]bool)  {}
+func (mockGPIO) SetAll(bool)              {}
 
 func TestPlayer(t *testing.T) {
 	config := newTestConfig(t,
@@ -176,6 +177,7 @@ type collectGPIO struct {
 	setAll    []bool
 }
 
+func (*collectGPIO) SetTracks([]string) error { return nil }
 func (c *collectGPIO) Execute(states map[string]bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

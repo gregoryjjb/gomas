@@ -45,6 +45,7 @@ func TestConcurrentSimulatedReinit(t *testing.T) {
 		func() error { return Init([]int{17}, []string{"Fence"}) },
 		func() error { return Init(nil, nil) },
 		func() error { return Execute(map[string]bool{"Roof": true, "Fence": false}) },
+		func() error { return SetTracks(nil) },
 		func() error { return SetAll(true) },
 		func() error { return SetAll(false) },
 	} {
@@ -69,4 +70,17 @@ func TestConcurrentSimulatedReinit(t *testing.T) {
 	require.Equal(t, map[int]bool{22: true, 26: true}, currentState)
 	require.NoError(t, SetAll(false))
 	require.Equal(t, map[int]bool{22: false, 26: false}, currentState)
+}
+
+func TestPlayChangesTracksWithoutChangingPins(t *testing.T) {
+	require.NoError(t, Init([]int{5, 4, 6}, nil))
+	t.Cleanup(func() { require.NoError(t, Close()) })
+	require.NoError(t, SetTracks([]string{"A", "B", "A"}))
+	require.NoError(t, Execute(map[string]bool{"A": true}))
+	require.Equal(t, map[int]bool{5: true, 4: false, 6: true}, currentState)
+	require.NoError(t, SetTracks([]string{"B", "A"}))
+	require.Error(t, SetTracks([]string{"A", "B", "C", "D"}))
+	require.NoError(t, SetAll(false))
+	require.NoError(t, Execute(map[string]bool{"A": true}))
+	require.Equal(t, map[int]bool{5: false, 4: true, 6: false}, currentState)
 }

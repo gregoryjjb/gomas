@@ -66,11 +66,40 @@ tracks = ["Roof 1", "Roof 2", "Roof 1"]
 
 (TODO this is slop, rewrite)
 
-Set `role = "master"` on one instance and `role = "slave"` on the rest. The master discovers slaves and sends them playback commands. Both sides must listen on a LAN address (for example, set `HOST=0.0.0.0`) so slaves can request their lighting tracks from the master.
+Set `role = "master"` on one Pi and `role = "slave"` on the other Pis. The master discovers both Go and [ESP32](embedded/README.md) slaves over mDNS. Both ends need a LAN address (for example, set `HOST=0.0.0.0` on the Pis).
 
-Playback commands use `/api/playSlave` with the query parameters `name`, `sha256` (64 hex characters), `slaveStartTimeMicro` (Unix microseconds), and `masterPort` (the master's actual HTTP listening port). The slave takes the master's IP from the incoming connection. On a cache miss it downloads [only its assigned tracks](FORMAT.md#filtered-playback) and catches up to the master's start time.
+### Master
 
-Go slaves keep one decoded sequence per show name in RAM. The hash identifies the show revision. Playing an edited show replaces just that entry. Changing `tracks` invalidates the cache, and restarting the process empties it. There is no fixed show count limit. Remote playback leaves the local show library untouched.
+Put `[slaves]` at the end of the master's `gomas.toml`. Each key is the device hostname from the dashboard. Use a unique hostname per device. Hostname matching ignores case and the optional `.local` suffix. Track names are case-sensitive.
+
+```toml
+role = "master"
+data_dir = "/home/pi/gomas-data"
+
+# Set top-level pinout and tracks here if the master also drives lights.
+
+[slaves]
+lights1 = ["Roof 1", "Roof 2", "Roof 1"]
+gomas-garage = ["Fence 1", "Fence 2"]
+```
+
+Edit these lists on the master's **Configuration** page. Changes take effect on the next play, including the next song in a playlist. Repeated names drive multiple outputs. Omit a device or give it an empty list to leave it unassigned. The dashboard still shows it, and manual static controls still reach it.
+
+### Go slave
+
+Keep the physical pin order on the device. In this example, `lights1` drives Roof 1 on BCM 4 and 6, and Roof 2 on BCM 5. Unassigned pins stay low during playback.
+
+```toml
+role = "slave"
+data_dir = "/home/pi/gomas-data"
+pinout = [4, 5, 6]
+```
+
+### Updating an existing setup
+
+Copy each device's current track list into the master's `[slaves]` table before updating. Keep the master's existing data directory, local pins and audio settings. Update the master first, then the slaves. Updated slaves require the new play command. The Go slave's local `tracks` setting is unnecessary for remote playback. Standalone playback still uses local `tracks`.
+
+Each play sends the show hash and ordered channels to the slave. A cache hit needs no download. On a miss the slave fetches [only the distinct tracks](FORMAT.md#filtered-playback) and catches up to the master's start time. Go slaves keep each combination in RAM until restart, including prior revisions and mappings. Remote playback leaves the local library untouched.
 
 ## Development
 
@@ -134,4 +163,4 @@ scripts/release.ps1 v1.2.3
 
 1. Install chrony `apt install chrony`
 2. Update the config `sudo nano /etc/chrony/chrony.conf` to have your time server
-3. 
+3.
