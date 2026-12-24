@@ -6,7 +6,7 @@ Play shows synced to music on your Christmas lights.
 
 1. Grab the latest release from [the releases page](https://github.com/gregoryjjb/gomas/releases/latest):
     ```sh
-    wget https://github.com/gregoryjjb/gomas/releases/download/v0.1.16/gomas-arm64.tgz
+    wget https://github.com/gregoryjjb/gomas/releases/download/v0.1.20/gomas-arm64.tgz
     ```
 
 2. Remove any previous version and extract the new version
