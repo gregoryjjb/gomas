@@ -168,11 +168,6 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 			return err
 		}
 
-		playlists, err := storage.ListPlaylists()
-		if err != nil {
-			return err
-		}
-
 		pagedata := struct {
 			Hostname    string
 			EditorURL   string
@@ -180,16 +175,10 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 			Slaves      map[string]Slave
 			Assignments SlaveAssignments
 			Shows       []string
-			Playlists   []Playlist
-			Exist       map[string]bool
-		}{Hostname: hostname, EditorURL: editorURL.String(), Role: config.Role(), Shows: shows, Playlists: playlists, Exist: make(map[string]bool)}
+		}{Hostname: hostname, EditorURL: editorURL.String(), Role: config.Role(), Shows: shows}
 		if pagedata.Role == RoleMaster {
 			pagedata.Slaves = registry.Snapshot()
 			pagedata.Assignments = config.Assignments()
-		}
-
-		for _, show := range shows {
-			pagedata.Exist[show] = true
 		}
 
 		tmpl, err := GetTemplates()
@@ -389,16 +378,6 @@ func NewServerHandler(config *Config, buildInfo BuildInfo, controller *Controlle
 		}
 
 		return storage.RenameShow(from, to)
-	})
-
-	// GET Playlists
-	get("/api/playlists", func(w http.ResponseWriter, r *http.Request) error {
-		playlists, err := storage.ListPlaylists()
-		if err != nil {
-			return err
-		}
-
-		return RespondJSON(w, playlists)
 	})
 
 	// Play single show

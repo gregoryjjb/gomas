@@ -60,55 +60,6 @@ func NewStorage(fs GomasFS, config *Config) *Storage {
 	}
 }
 
-//////////////
-// Playlists
-
-type PlaylistShow struct {
-	ID     string `json:"id"`
-	Exists bool
-}
-
-type Playlist struct {
-	ID    string   `json:"id"`
-	Shows []string `json:"shows"`
-}
-
-func (s *Storage) ListPlaylists() ([]Playlist, error) {
-	file, err := s.fs.Open("playlists.json")
-	if err != nil {
-		if errors.Is(err, afero.ErrFileNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer file.Close()
-
-	// shows, err := ListShows()
-	// if err != nil {
-	// 	return nil, err
-	// }
-	// showset := make(map[string]ShowInfo)
-	// for _, show := range shows {
-	// 	showset[show.ID] = *show
-	// }
-
-	var data []Playlist
-	if err := json.UnmarshalRead(file, &data); err != nil {
-		return nil, err
-	}
-
-	// for i, playlist := range data {
-	// 	for j, show := range playlist.Shows {
-	// 		if _, exists := showset[show.ID]; !exists {
-	// 			show.Exists = false
-	// 			data[i].Shows[j] = show
-	// 		}
-	// 	}
-	// }
-
-	return data, nil
-}
-
 //////////
 // Shows
 

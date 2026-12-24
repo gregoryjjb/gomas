@@ -8,7 +8,7 @@ Gomas supports only version 3. The version is the string `"3"`, not the number
 `3`. Unversioned documents and all other versions, including version 2, are
 rejected without migration. The Go model and decoder are in
 [format.go](format.go). The [controller](controller.go) coordinates audio and
-playlists. The [player](player.go) applies lighting cues to GPIO.
+the Play All queue. The [player](player.go) applies lighting cues to GPIO.
 
 ## JSON structure
 

@@ -40,6 +40,32 @@ func TestMasterAssignments(t *testing.T) {
 	require.Equal(t, []string{"Roof 2", "Roof 1", "Roof 2"}, c.Assignments().For("garage"))
 }
 
+func TestPlaylistConfig(t *testing.T) {
+	const base = `data_dir = "/data"
+[slaves]
+garage = ["Roof 1"]
+`
+	c := newTestConfig(t, gomas.Flags{}, nil, base+`[playlists]
+Christmas = ["Wizards in Winter", "Carol of the Bells"]
+"Opening Night" = ["Intro", "Finale", "Intro"]`)
+	require.Equal(t, []string{"Wizards in Winter", "Carol of the Bells"}, c.Playlists()["Christmas"])
+	require.Equal(t, []string{"Intro", "Finale", "Intro"}, c.Playlists()["Opening Night"])
+	require.Equal(t, []string{"Roof 1"}, c.Assignments().For("garage"))
+
+	for _, invalid := range []string{
+		`Christmas = "Intro"`, `Christmas = ["Intro", 42]`,
+		`" " = ["Intro"]`, `Christmas = [""]`, `Christmas = ["bad/name"]`,
+	} {
+		require.Error(t, c.WriteToml(base+"[playlists]\n"+invalid), invalid)
+	}
+	require.Len(t, c.Playlists(), 2)
+	require.NoError(t, c.WriteToml(base+`[playlists]
+Christmas = ["Finale"]`))
+	require.Equal(t, map[string][]string{"Christmas": {"Finale"}}, c.Playlists())
+	require.NoError(t, c.WriteToml(base))
+	require.Empty(t, c.Playlists())
+}
+
 func TestRejectInvalidGPIOConfig(t *testing.T) {
 	fs := gomas.NewGomasMemFS()
 	require.NoError(t, fs.MkdirAll("/data", 0755))

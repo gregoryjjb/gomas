@@ -30,10 +30,6 @@ GET http://localhost:1225/panic
 
 ###
 
-GET http://localhost:1225/api/playlists
-
-###
-
 PUT http://localhost:1225/api/rename?from=carol_of_the_bells&to=Carol%20of%20the%20Bells
 
 

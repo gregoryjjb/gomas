@@ -60,6 +60,11 @@ pinout = [2, 3, 4, 17]
 # tracks[i] controls pinout[i]. Repeated names drive multiple pins.
 # Fewer tracks than pins is allowed; more tracks than pins is an error.
 tracks = ["Roof 1", "Roof 2", "Roof 1"]
+
+# Define playlists. Order is preserved for playback.
+# Missing songs will be skipped and log a warning.
+[playlists]
+Christmas = ["Wizards in Winter", "Carol of the Bells"]
 ```
 
 ## Linking multiple instances
@@ -83,7 +88,7 @@ lights1 = ["Roof 1", "Roof 2", "Roof 1"]
 gomas-garage = ["Fence 1", "Fence 2"]
 ```
 
-Edit these lists on the master's **Configuration** page. Changes take effect on the next play, including the next song in a playlist. Repeated names drive multiple outputs. Omit a device or give it an empty list to leave it unassigned. The dashboard still shows it, and manual static controls still reach it.
+Edit these lists on the master's **Configuration** page. Changes take effect on the next play, including the next song in the playlist. Repeated names drive multiple outputs. Omit a device or give it an empty list to leave it unassigned. The dashboard still shows it, and manual static controls still reach it.
 
 ### Go slave
 

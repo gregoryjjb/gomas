@@ -138,29 +138,6 @@
           {{end}}
         </ul>
 
-        <!-- Playlists -->
-        <div>
-          <h2 class="text-xl font-semibold mb-3">Playlists</h2>
-          {{if .Playlists}}
-          <ul class="flex flex-col gap-3 pl-3">
-            {{range .Playlists}}
-            <li>
-              <p class="mb-2">{{.ID}}</p>
-              <ul class="pl-3">
-                {{range .Shows}}
-                <li>
-                  <p class="text-sm text-slate-400">{{$}} {{.}}</p>
-                </li>
-                {{end}}
-              </ul>
-            </li>
-            {{end}}
-          </ul>
-          {{else}}
-          <p class="text-gray-500 italic">No playlists</p>
-          {{end}}
-        </div>
-
         <!-- Slaves -->
         {{if eq .Role "master"}}
         <div>

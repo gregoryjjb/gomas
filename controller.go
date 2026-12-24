@@ -64,7 +64,7 @@ const (
 	StateDead    = "dead"
 )
 
-// Controller coordinates local audio, the playlist and commands from a master.
+// Controller coordinates local audio, the playlist, and commands from a master.
 // Only run changes playback. HTTP handlers can read the state and active snapshot.
 type Controller struct {
 	ctx            context.Context

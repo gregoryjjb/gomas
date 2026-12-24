@@ -68,6 +68,7 @@ type ConfigTOML struct {
 	Pinout          []int                 `toml:"pinout"`
 	Tracks          []string              `toml:"tracks"`
 	Slaves          SlaveAssignments      `toml:"slaves"`
+	Playlists       map[string][]string   `toml:"playlists"`
 	Bias            *DurationMarshallable `toml:"bias"`
 	RestPeriod      *DurationMarshallable `toml:"rest_period"`
 	FramesPerSecond *int                  `toml:"frames_per_second"`
@@ -200,6 +201,12 @@ func ParseToml(raw string, fs GomasFS) (*ConfigTOML, error) {
 	}
 	c.Slaves = assignments
 
+	for name := range c.Playlists {
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("playlist name cannot be blank")
+		}
+	}
+
 	return &c, nil
 }
 
@@ -315,6 +322,11 @@ func (c *Config) Tracks() []string {
 
 func (c *Config) Assignments() SlaveAssignments {
 	return c.toml.Load().Slaves
+}
+
+// Playlists maps each playlist name to its show names in playback order.
+func (c *Config) Playlists() map[string][]string {
+	return c.toml.Load().Playlists
 }
 
 func (c *Config) Pinout() []int {
